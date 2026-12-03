@@ -1,0 +1,17 @@
+[package]
+name = "tally"
+description = "Report progress, metrics and files from a program as a tree of tasks."
+keywords = ["progress", "instrumentation", "benchmark", "metrics", "tasks"]
+categories = ["development-tools::profiling", "command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tally-core.workspace = true
+
+[lints]
+workspace = true

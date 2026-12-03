@@ -1,0 +1,23 @@
+[package]
+name = "tally-jsonl"
+description = "Writes a tally task tree to a JSON Lines file and reads it back."
+keywords = ["progress", "jsonl", "report", "tally"]
+categories = ["development-tools::profiling", "encoding"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tally-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tally.workspace = true
+tally-term.workspace = true
+
+[lints]
+workspace = true
