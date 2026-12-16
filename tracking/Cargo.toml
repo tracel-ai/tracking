@@ -1,6 +1,6 @@
 [package]
 name = "tracking"
-description = "Report progress, metrics and files from a program as a tree of tasks."
+description = "Report what a program is doing as a tree of tasks, with progress, metrics, events and outputs."
 keywords = ["progress", "instrumentation", "benchmark", "metrics", "tasks"]
 categories = ["development-tools::profiling", "command-line-utilities"]
 version.workspace = true
@@ -13,11 +13,19 @@ repository.workspace = true
 default = ["macros"]
 # The #[instrument] attribute.
 macros = ["dep:tracking-macros"]
+# `value::serde`, to record any `Serialize` type as an attribute.
+serde = ["tracking-core/serde"]
 
 [dependencies]
 pin-project-lite.workspace = true
 tracking-core.workspace = true
 tracking-macros = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

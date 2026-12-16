@@ -18,7 +18,7 @@ pub const PARENT_ENV: &str = "TRACKING_PARENT";
 /// Identifies this process in reports.
 #[derive(Debug)]
 pub struct Origin {
-    tag: String,
+    id: String,
     parent: Option<String>,
 }
 
@@ -30,15 +30,15 @@ impl Origin {
             let parent = std::env::var(PARENT_ENV).ok();
             let parent = parent.map(|parent| parent.trim().to_owned());
             Origin {
-                tag: random_tag(),
+                id: random_id(),
                 parent: parent.filter(|parent| !parent.is_empty()),
             }
         })
     }
 
-    /// Returns this process's tag: sixteen random hex digits.
-    pub fn tag(&self) -> &str {
-        &self.tag
+    /// Returns this process's id: sixteen random hex digits, which never contain a `.`.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// Returns the global id of the parent task, if one was passed in [`PARENT_ENV`].
@@ -48,11 +48,11 @@ impl Origin {
 
     /// Returns the global id of `task`, like `3e56eb84a1c0d27f.14`.
     pub fn global_id(&self, task: TaskId) -> String {
-        format!("{}.{}", self.tag, task)
+        format!("{}.{}", self.id, task)
     }
 }
 
-fn random_tag() -> String {
+fn random_id() -> String {
     // RandomState has random keys per process.
     let mut hasher = RandomState::new().build_hasher();
     std::process::id().hash(&mut hasher);

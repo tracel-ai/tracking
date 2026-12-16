@@ -1,19 +1,19 @@
-use crate::event::{Event, Outcome, TaskEnd, TaskKind, TaskView};
+use crate::builder::{EventBuilder, MetricBuilder, OutputBuilder};
 use crate::process::{Origin, PARENT_ENV};
+use crate::record::{Outcome, Record, TaskEnd, TaskUpdate, TaskView};
 use crate::subscriber::Dispatch;
-use crate::{Field, MetricBuilder, PointBuilder};
+use crate::{Attributes, ToValue};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::Deref;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// Identifies a task within its process.
 ///
@@ -43,6 +43,7 @@ impl fmt::Display for TaskId {
 
 /// How far a task has come.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Progress {
     /// Steps done.
     pub done: u64,
@@ -61,39 +62,47 @@ impl Progress {
     }
 }
 
-/// Stored in `State::total` when the total is unknown.
-const NO_TOTAL: u64 = u64::MAX;
-
 /// A task's data, shared by its handles and by the views subscribers keep.
 pub(crate) struct State {
     pub(crate) id: TaskId,
     pub(crate) parent: Option<TaskId>,
     pub(crate) name: Cow<'static, str>,
-    pub(crate) kind: TaskKind,
-    pub(crate) fields: Vec<Field>,
     pub(crate) unit: Option<Cow<'static, str>>,
     pub(crate) started_at: SystemTime,
+    pub(crate) started: Instant,
+    attributes: Mutex<Attributes>,
     done: AtomicU64,
-    total: AtomicU64,
+    /// Set rarely, so a lock keeps the total and whether it is known consistent.
+    total: Mutex<Option<u64>>,
     finished: AtomicBool,
     ending: Mutex<Option<Ending>>,
-    message: Mutex<Option<Arc<str>>>,
+    message: Mutex<Option<String>>,
 }
 
 /// How a task was told to end, before its last handle was dropped.
 enum Ending {
-    Failed(String),
     Cancelled,
-    /// A panic unwound through a scope where the task was current. Nothing replaces it.
+    Failed(String),
+    /// A panic unwound through a scope where the task was current.
     Panicked,
+}
+
+impl Ending {
+    /// A task ends in the most severe way it was told to.
+    fn severity(&self) -> u8 {
+        match self {
+            Ending::Cancelled => 1,
+            Ending::Failed(_) => 2,
+            Ending::Panicked => 3,
+        }
+    }
 }
 
 impl State {
     pub(crate) fn new(
         parent: Option<TaskId>,
         name: Cow<'static, str>,
-        kind: TaskKind,
-        fields: Vec<Field>,
+        attributes: Attributes,
         total: Option<u64>,
         unit: Option<Cow<'static, str>>,
     ) -> State {
@@ -101,12 +110,12 @@ impl State {
             id: TaskId::next(),
             parent,
             name,
-            kind,
-            fields,
             unit,
             started_at: SystemTime::now(),
+            started: Instant::now(),
+            attributes: Mutex::new(attributes),
             done: AtomicU64::new(0),
-            total: AtomicU64::new(total.unwrap_or(NO_TOTAL)),
+            total: Mutex::new(total),
             finished: AtomicBool::new(false),
             ending: Mutex::new(None),
             message: Mutex::new(None),
@@ -114,10 +123,9 @@ impl State {
     }
 
     pub(crate) fn progress(&self) -> Progress {
-        let total = self.total.load(Ordering::Relaxed);
         Progress {
             done: self.done.load(Ordering::Relaxed),
-            total: (total != NO_TOTAL).then_some(total),
+            total: *lock(&self.total),
         }
     }
 
@@ -125,10 +133,17 @@ impl State {
         self.finished.load(Ordering::Acquire)
     }
 
-    pub(crate) fn message(&self) -> Option<Arc<str>> {
-        let message = self.message.lock().unwrap_or_else(PoisonError::into_inner);
-        message.clone()
+    pub(crate) fn message(&self) -> Option<String> {
+        lock(&self.message).clone()
     }
+
+    pub(crate) fn attributes(&self) -> Attributes {
+        lock(&self.attributes).clone()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Shared by all clones of a `Task`. Dropping it ends the task.
@@ -139,12 +154,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let ending = self
-            .state
-            .ending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let ending = lock(&self.state.ending).take();
         let outcome = match ending {
             Some(Ending::Failed(reason)) => Outcome::Failed { reason },
             Some(Ending::Cancelled) => Outcome::Cancelled,
@@ -153,10 +163,11 @@ impl Drop for Inner {
             None => Outcome::Succeeded,
         };
         self.state.finished.store(true, Ordering::Release);
-        self.subscriber.on_event(&Event::End(TaskEnd {
+        self.subscriber.emit(&Record::TaskEnd(TaskEnd {
             task: self.state.id,
             outcome,
             time: SystemTime::now(),
+            duration: self.state.started.elapsed(),
         }));
     }
 }
@@ -164,6 +175,15 @@ impl Drop for Inner {
 thread_local! {
     /// Tasks entered on this thread. The last one is current.
     static ENTERED: RefCell<Vec<Task>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds `delta` to the steps of the current task, without cloning its handle.
+pub fn inc_current(delta: u64) {
+    let _ = ENTERED.try_with(|entered| {
+        if let Some(task) = entered.borrow().last() {
+            task.inc(delta);
+        }
+    });
 }
 
 /// A handle to a task.
@@ -181,7 +201,7 @@ pub struct Task {
 impl Task {
     pub(crate) fn open(state: State, subscriber: Dispatch) -> Task {
         let state = Arc::new(state);
-        subscriber.on_event(&Event::Start(TaskView::new(Arc::clone(&state))));
+        subscriber.emit(&Record::TaskStart(TaskView::new(Arc::clone(&state))));
         Task {
             inner: Some(Arc::new(Inner { state, subscriber })),
         }
@@ -199,7 +219,7 @@ impl Task {
     }
 
     /// Returns `true` if the task is disabled.
-    pub fn is_none(&self) -> bool {
+    pub fn is_disabled(&self) -> bool {
         self.inner.is_none()
     }
 
@@ -232,7 +252,7 @@ impl Task {
         f()
     }
 
-    /// Adds `delta` to the number of steps done.
+    /// Adds `delta` to the number of steps done. It is a single atomic add.
     pub fn inc(&self, delta: u64) {
         if let Some(inner) = &self.inner {
             inner.state.done.fetch_add(delta, Ordering::Relaxed);
@@ -246,10 +266,10 @@ impl Task {
         }
     }
 
-    /// Sets the total number of steps.
-    pub fn set_total(&self, total: u64) {
+    /// Sets the total number of steps, or `None` if it isn't known.
+    pub fn set_total(&self, total: Option<u64>) {
         if let Some(inner) = &self.inner {
-            inner.state.total.store(total, Ordering::Relaxed);
+            *lock(&inner.state.total) = total;
         }
     }
 
@@ -269,34 +289,66 @@ impl Task {
     pub fn set_message(&self, message: impl Into<String>) {
         if let Some(inner) = &self.inner {
             let message: String = message.into();
-            let message = (!message.is_empty()).then(|| Arc::from(message));
-            let mut slot = inner
-                .state
-                .message
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *slot = message;
+            *lock(&inner.state.message) = (!message.is_empty()).then_some(message);
         }
     }
 
+    /// Sets an attribute of the task, replacing one with the same name.
+    ///
+    /// Use it for what describes the task but is only known while it runs, like the machine
+    /// it was scheduled on. What the task produced is an [`output`](Task::output) instead.
+    /// Subscribers receive a [`Record::TaskUpdate`].
+    pub fn set_attr(&self, name: impl Into<Cow<'static, str>>, value: impl ToValue) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let (name, value) = (name.into(), value.to_value());
+        lock(&inner.state.attributes).set(name.clone(), value.clone());
+        let mut attributes = Attributes::new();
+        attributes.set(name, value);
+        inner.subscriber.emit(&Record::TaskUpdate(TaskUpdate {
+            task: inner.state.id,
+            attributes,
+            time: SystemTime::now(),
+        }));
+    }
+
     /// Returns a builder for a metric of this task.
+    ///
+    /// ```
+    /// # let task = tracking_core::Task::none();
+    /// task.metric("latency").unit("ms").lower_is_better().record(3.2);
+    /// task.metric("rows").attr("file", "users.csv").record(1200.0);
+    /// ```
     pub fn metric(&self, name: impl Into<Cow<'static, str>>) -> MetricBuilder {
-        MetricBuilder::new(self.clone(), name.into())
+        MetricBuilder::new(self, name.into())
     }
 
-    /// Returns a builder for a point of one of this task's series.
-    pub fn point(&self, series: impl Into<Cow<'static, str>>) -> PointBuilder {
-        PointBuilder::new(self.clone(), series.into())
+    /// Returns a builder for an event of this task.
+    ///
+    /// ```
+    /// # let task = tracking_core::Task::none();
+    /// task.event("retry").attr("attempt", 2).record();
+    /// ```
+    pub fn event(&self, name: impl Into<Cow<'static, str>>) -> EventBuilder {
+        EventBuilder::new(self, name.into())
     }
 
-    /// Reports a file produced by this task.
-    pub fn artifact(&self, path: impl Into<PathBuf>) {
-        crate::record::artifact(self, path.into());
+    /// Returns a builder for something this task produced. The value is only converted if
+    /// a subscriber will receive it.
+    ///
+    /// ```
+    /// # let task = tracking_core::Task::none();
+    /// task.output("image", "registry.example.com/app:1.4").record();
+    /// ```
+    pub fn output(&self, name: impl Into<Cow<'static, str>>, value: impl ToValue) -> OutputBuilder {
+        OutputBuilder::new(self, name.into(), value)
     }
 
     /// Marks the task as failed. It still ends when the last handle is dropped.
     ///
-    /// This replaces an earlier call to `fail` or [`cancel`](Task::cancel), but not a panic.
+    /// The first reason is kept if `fail` is called again. A failure replaces a
+    /// cancellation, but not a panic.
     pub fn fail(&self, reason: impl Into<String>) {
         self.set_ending(Ending::Failed(reason.into()));
     }
@@ -304,19 +356,16 @@ impl Task {
     /// Marks the task as cancelled: it stopped before it finished, without failing. It
     /// still ends when the last handle is dropped.
     ///
-    /// This replaces an earlier call to [`fail`](Task::fail) or `cancel`, but not a panic.
+    /// It doesn't replace a failure or a panic.
     pub fn cancel(&self) {
         self.set_ending(Ending::Cancelled);
     }
 
     fn set_ending(&self, ending: Ending) {
         if let Some(inner) = &self.inner {
-            let mut slot = inner
-                .state
-                .ending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !matches!(*slot, Some(Ending::Panicked)) {
+            let mut slot = lock(&inner.state.ending);
+            let current = slot.as_ref().map_or(0, Ending::severity);
+            if ending.severity() > current {
                 *slot = Some(ending);
             }
         }
@@ -355,9 +404,7 @@ impl Task {
     }
 
     pub(crate) fn dispatch(&self) -> Option<Dispatch> {
-        self.inner
-            .as_ref()
-            .map(|inner| Arc::clone(&inner.subscriber))
+        self.inner.as_ref().map(|inner| inner.subscriber.clone())
     }
 }
 
@@ -369,13 +416,13 @@ impl fmt::Debug for Task {
                 .field("id", &inner.state.id)
                 .field("name", &inner.state.name)
                 .finish_non_exhaustive(),
-            None => f.write_str("Task(none)"),
+            None => f.write_str("Task(disabled)"),
         }
     }
 }
 
 fn push(task: &Task) {
-    if !task.is_none() {
+    if !task.is_disabled() {
         let _ = ENTERED.try_with(|entered| entered.borrow_mut().push(task.clone()));
     }
 }
@@ -418,6 +465,8 @@ impl Drop for Entered<'_> {
 ///
 /// Returned by [`Task::entered`] and [`TaskBuilder::entered`](crate::TaskBuilder::entered).
 /// It derefs to [`Task`]. It can't be sent to another thread, but the task can be cloned.
+///
+/// `let _ = task.entered()` ends the task at once. Bind it to a name, like `_task`.
 #[must_use = "the task ends when it is dropped"]
 #[derive(Debug)]
 pub struct EnteredTask {

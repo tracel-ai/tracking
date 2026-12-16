@@ -7,54 +7,54 @@ use tracking_core::Task;
 /// Runs a future inside a task.
 ///
 /// Don't hold an [`Entered`](crate::Entered) guard across an `.await`: the future can
-/// resume on another thread. Instrument the future instead, which enters the task each
+/// resume on another thread. Run the future in the task instead, which enters the task each
 /// time the future is polled.
 ///
 /// ```
-/// use tracking::Instrument;
+/// use tracking::TrackFuture;
 ///
 /// async fn download() {}
 ///
 /// # async fn run() {
-/// download().instrument(tracking::task("download").start()).await;
+/// download().in_task(tracking::task("download").start()).await;
 /// # }
 /// ```
-pub trait Instrument: Future + Sized {
+pub trait TrackFuture: Future + Sized {
     /// Makes `task` the current task while this future is polled.
     ///
     /// The future holds a handle to the task, so the task doesn't end before the future is
     /// dropped.
-    fn instrument(self, task: Task) -> Instrumented<Self> {
-        Instrumented { future: self, task }
+    fn in_task(self, task: Task) -> InTask<Self> {
+        InTask { future: self, task }
     }
 
-    /// Instruments the future with the current task.
-    fn in_current_task(self) -> Instrumented<Self> {
-        self.instrument(Task::current())
+    /// Runs the future in the task that is current now, wherever it is polled later.
+    fn in_current_task(self) -> InTask<Self> {
+        self.in_task(Task::current())
     }
 }
 
-impl<F: Future> Instrument for F {}
+impl<F: Future> TrackFuture for F {}
 
 pin_project! {
-    /// A future running inside a task. Returned by [`Instrument::instrument`].
+    /// A future running inside a task. Returned by [`TrackFuture::in_task`].
     #[must_use = "futures do nothing unless polled"]
     #[derive(Debug)]
-    pub struct Instrumented<F> {
+    pub struct InTask<F> {
         #[pin]
         future: F,
         task: Task,
     }
 }
 
-impl<F> Instrumented<F> {
+impl<F> InTask<F> {
     /// Returns the task.
     pub fn task(&self) -> &Task {
         &self.task
     }
 }
 
-impl<F: Future> Future for Instrumented<F> {
+impl<F: Future> Future for InTask<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {

@@ -1,5 +1,6 @@
-//! Core types for [tracking](https://github.com/jwric/tracking): the [`Subscriber`] trait, the
-//! [events](event) subscribers receive, and the [`Task`] handle.
+//! Core types for [tracking](https://github.com/jwric/tracking): the [`Task`] handle, the
+//! [records](record) subscribers receive, attribute [values](value) and the [`Subscriber`]
+//! trait.
 //!
 //! Programs and libraries should use the `tracking` crate, which re-exports everything here and
 //! adds the functions and macros used to report. Subscribers only need this crate.
@@ -9,18 +10,22 @@
 //! build the same tree, as long as they depend on the same version of `tracking-core`.
 
 mod builder;
-mod record;
 mod task;
-mod value;
 
-pub mod event;
 pub mod process;
+pub mod record;
 pub mod subscriber;
+pub mod value;
 
-pub use builder::TaskBuilder;
-pub use record::{MetricBuilder, PointBuilder};
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::task::inc_current;
+}
+
+pub use builder::{EventBuilder, MetricBuilder, OutputBuilder, TaskBuilder};
 pub use subscriber::{
-    SetGlobalSubscriberError, Subscriber, set_global_subscriber, with_subscriber,
+    DefaultGuard, SetGlobalSubscriberError, Subscriber, set_default, set_global_subscriber,
+    with_subscriber,
 };
 pub use task::{Entered, EnteredTask, Progress, Task, TaskId};
-pub use value::{Field, Value};
+pub use value::{Attributes, ToValue, Value};

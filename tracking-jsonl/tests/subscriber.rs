@@ -4,11 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use tracking::with_subscriber;
-use tracking_jsonl::format::{Better, Outcome, TaskKind};
+use tracking::{Value, with_subscriber};
+use tracking_jsonl::format::{Better, Outcome};
 use tracking_jsonl::{JsonlSubscriber, Report};
 
-/// Longer than the writer's sample interval.
+/// Longer than the writer's default flush interval.
 const WRITER_PERIOD_PASSED: Duration = Duration::from_millis(800);
 
 /// A report file, removed on drop.
@@ -25,6 +25,10 @@ impl TempReport {
     fn text(&self) -> String {
         fs::read_to_string(&self.0).unwrap_or_default()
     }
+
+    fn report(&self) -> Report {
+        Report::read(&self.0).unwrap()
+    }
 }
 
 impl Drop for TempReport {
@@ -38,43 +42,72 @@ fn round_trip() {
     let file = TempReport::new("tree");
     let (jsonl, guard) = JsonlSubscriber::append(&file.0).unwrap();
     with_subscriber(jsonl, || {
-        let train = tracking::task!("train", backend = "cuda")
+        let options = tracking::attrs! { batch: 500, columns: ["id", "email"] };
+        let import = tracking::task!("import", database = "analytics", options)
             .total(3)
             .entered();
-        for epoch in 0..3u64 {
-            let _epoch = tracking::task!("epoch", index = epoch).entered();
-            tracking::point("loss")
-                .step(epoch)
-                .record(1.0 / (epoch + 1) as f64);
-            train.inc(1);
+        for index in 0..3u64 {
+            let _file = tracking::task!("file", index).entered();
+            tracking::metric("rows").record(1000.0 * (index + 1) as f64);
+            import.inc(1);
         }
-        tracking::metric("accuracy").higher_is_better().record(0.9);
-        tracking::artifact("model.bin");
+        tracking::metric("error_rate")
+            .lower_is_better()
+            .record(0.01);
+        tracking::event("vacuum").attr("table", "users").record();
+        tracking::output("table", "analytics.users")
+            .attr("rows", 6000)
+            .record();
     });
     guard.flush();
 
-    let report = Report::read(&file.0).unwrap();
-    let train = report.roots().next().unwrap();
-    assert_eq!(train.name, "train");
-    assert_eq!(train.fields["backend"].to_string(), "cuda");
-    let progress = train.progress.as_ref().unwrap();
-    assert_eq!((progress.done, progress.total), (3, Some(3)));
+    let report = file.report();
+    let import = report.roots().next().unwrap();
+    let options = import.attributes.get("options").map(Value::to_string);
     assert_eq!(
-        train.metric("accuracy").and_then(|metric| metric.better),
-        Some(Better::Higher)
+        options.as_deref(),
+        Some("{batch: 500, columns: [id, email]}")
     );
-    assert_eq!(train.artifacts[0].path, "model.bin");
+    assert_eq!((import.done, import.total), (3, Some(3)));
+    let better = import.metric("error_rate").and_then(|metric| metric.better);
+    assert_eq!(better, Some(Better::Lower));
+    assert_eq!(import.events[0].name, "vacuum");
+    let table = &import.outputs[0];
     assert_eq!(
-        train.end.as_ref().map(|end| end.outcome),
+        (table.value.to_string(), table.attributes.get("rows")),
+        ("analytics.users".to_owned(), Some(&Value::U64(6000)))
+    );
+    assert_eq!(
+        import.end.as_ref().map(|end| end.outcome),
         Some(Outcome::Succeeded)
     );
-    let epochs: Vec<&str> = report
-        .children(train)
-        .map(|task| task.name.as_str())
-        .collect();
-    assert_eq!(epochs, ["epoch"; 3]);
-    let points: usize = report.children(train).map(|task| task.points.len()).sum();
-    assert_eq!(points, 3);
+    let rows: usize = report.children(import).map(|task| task.metrics.len()).sum();
+    assert_eq!(rows, 3);
+    assert_eq!(report.skipped(), 0);
+}
+
+#[test]
+fn non_finite_values() {
+    let file = TempReport::new("non-finite");
+    let (jsonl, guard) = JsonlSubscriber::append(&file.0).unwrap();
+    with_subscriber(jsonl, || {
+        let _task = tracking::task("divide").attr("ratio", f64::NAN).entered();
+        tracking::metric("ratio").record(f64::NAN);
+        tracking::metric("ratio").record(f64::INFINITY);
+        tracking::output("ratios", [1.0, f64::NAN]).record();
+    });
+    guard.flush();
+
+    let report = file.report();
+    let task = report.roots().next().unwrap();
+    let ratios: Vec<f64> = task.metrics.iter().map(|metric| metric.value).collect();
+    assert!(ratios[0].is_nan());
+    assert_eq!(ratios[1], f64::INFINITY);
+    assert_eq!(task.outputs[0].value.to_string(), "[1, NaN]");
+    assert_eq!(
+        task.attributes.get("ratio"),
+        Some(&Value::String("NaN".to_owned()))
+    );
     assert_eq!(report.skipped(), 0);
 }
 
@@ -89,39 +122,73 @@ fn unit_and_message() {
     });
     guard.flush();
 
-    let report = Report::read(&file.0).unwrap();
+    let report = file.report();
     let download = report.roots().next().unwrap();
     assert_eq!(download.unit.as_deref(), Some("B"));
-    let progress = download.progress.as_ref().unwrap();
-    assert_eq!(progress.message.as_deref(), Some("shard 1 of 4"));
-    assert!(
-        report
-            .to_string()
-            .contains("1.0 KiB/4.0 KiB  · shard 1 of 4")
-    );
+    assert_eq!(download.message.as_deref(), Some("shard 1 of 4"));
+    let text = report.to_string();
+    assert!(text.contains("1.0 KiB/4.0 KiB  · shard 1 of 4"), "{text}");
 }
 
 #[test]
-fn quiet_while_measuring() {
-    let file = TempReport::new("measure");
+fn updated_attributes() {
+    let file = TempReport::new("update");
     let (jsonl, guard) = JsonlSubscriber::append(&file.0).unwrap();
     with_subscriber(jsonl, || {
-        let region = tracking::measure!("matmul", size = 4096u64).entered();
-        tracking::metric("tflops").unit("TFLOP/s").record(41.5);
+        let train = tracking::task("train")
+            .attr("best", 0)
+            .attr("model", "mlp")
+            .entered();
+        train.set_attr("best", 7);
+    });
+    guard.flush();
+
+    let train = file.report().tasks().next().unwrap().clone();
+    let attributes: Vec<String> = train
+        .attributes
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    assert_eq!(attributes, ["best=7", "model=mlp"]);
+}
+
+#[test]
+fn flush_manually() {
+    let file = TempReport::new("manual");
+    let builder = JsonlSubscriber::builder().flush_manually();
+    let (jsonl, guard) = builder.append(&file.0).unwrap();
+    with_subscriber(jsonl, || {
+        let _matmul = tracking::task("matmul").attr("size", 4096).entered();
+        tracking::metric("throughput").unit("TFLOP/s").record(41.5);
         thread::sleep(WRITER_PERIOD_PASSED);
         assert_eq!(file.text(), "");
-        drop(region);
+    });
+    guard.flush();
+
+    let report = file.report();
+    let matmul = report.roots().next().unwrap();
+    assert_eq!(
+        matmul.metric("throughput").map(|metric| metric.value),
+        Some(41.5)
+    );
+    assert!(matmul.end.as_ref().and_then(|end| end.duration).is_some());
+}
+
+#[test]
+fn progress_reset() {
+    let file = TempReport::new("reset");
+    let builder = JsonlSubscriber::builder().flush_manually();
+    let (jsonl, guard) = builder.append(&file.0).unwrap();
+    with_subscriber(jsonl, || {
+        let task = tracking::task("retry").entered();
+        task.inc(5);
+        guard.flush();
+        task.set_done(0);
     });
     drop(guard);
 
-    let report = Report::read(&file.0).unwrap();
-    let region = report.roots().next().unwrap();
-    assert_eq!(region.kind, TaskKind::Measure);
-    assert_eq!(
-        region.metric("tflops").map(|metric| metric.value),
-        Some(41.5)
-    );
-    assert!(region.end.is_some());
+    let report = file.report();
+    assert_eq!(report.roots().next().unwrap().done, 0);
 }
 
 #[test]
@@ -132,18 +199,9 @@ fn progress_while_running() {
         let task = tracking::task("download").total(10).entered();
         task.inc(4);
         thread::sleep(WRITER_PERIOD_PASSED);
-        let report = Report::parse(&file.text());
+        let report: Report = file.text().parse().unwrap();
         let download = report.roots().next().unwrap();
         assert!(download.end.is_none());
-        assert_eq!(
-            download.progress.as_ref().map(|progress| progress.done),
-            Some(4)
-        );
+        assert_eq!(download.done, 4);
     });
-}
-
-#[test]
-fn from_env_unset() {
-    let made = JsonlSubscriber::from_env("TRACKING_JSONL_TEST_UNSET").unwrap();
-    assert!(made.is_none());
 }

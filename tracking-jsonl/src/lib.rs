@@ -1,17 +1,17 @@
 //! A [tracking](https://github.com/jwric/tracking) subscriber that writes the task tree to a
 //! [JSON Lines](https://jsonlines.org) file, and a reader for those files.
 //!
-//! Usually the program writes a report only when whatever runs it asks for one, by setting
-//! an environment variable to a path:
+//! By convention, a program writes a report when the [`REPORT_ENV`] environment variable
+//! holds a path, so that whoever runs it decides whether to collect one:
 //!
 //! ```no_run
 //! use tracking_jsonl::JsonlSubscriber;
 //!
 //! fn main() -> std::io::Result<()> {
-//!     let (jsonl, _guard) = JsonlSubscriber::from_env("TRACKING_REPORT")?.unzip();
+//!     let (jsonl, _guard) = JsonlSubscriber::from_env()?.unzip();
 //!     tracking::set_global_subscriber(jsonl).unwrap();
 //!
-//!     let _train = tracking::task("train").entered();
+//!     let _release = tracking::task("release").entered();
 //!     // ...
 //!     Ok(())
 //! }
@@ -32,26 +32,33 @@
 //! ```
 //!
 //! ```text
-//! job demo=tracking  ✓ 9.84s
-//! ├─ train backend=cuda epochs=3  ✓ 3.12s  3/3
-//! │  ├─ epoch index=0  ✓ 1.03s  40/40
-//! │  │    = val_accuracy 0.7 (higher is better)
+//! release version=1.4.0  ✓ 7.71s
+//! ├─ build  ✓ 1.61s  2/2
+//! │  ├─ compile target=x86_64-linux  ✓ 1.61s  40/40 crates
+//! │  │    → binary target/x86_64-linux/release/app
 //! ...
-//! └─ export  ✓ 1.31s
-//!    └─ write-shards format=safetensors  ✓ 1.22s  8/8
-//!         + /tmp/model.safetensors
+//! ├─ smoke-bench requests=200  ✓ 0.80s
+//! │    = p99_latency=41 ms ↓
+//! └─ upload  ✓ 1.31s
+//!    ├─ push registry=primary  ✓ 0.96s  18.0 MiB/18.0 MiB
+//!    │    → url https://primary.example.com/releases/app-1.4.0.tar.gz
+//!    └─ push registry=backup  ✗ 0.36s (connection reset)  5.6 MiB/18.0 MiB
 //! ```
 //!
 //! The [`format`](mod@format) module has the types for each line.
 
 pub mod format;
+mod json;
 mod render;
 mod report;
 mod subscriber;
 mod writer;
 
-pub use report::{Node, Report};
-pub use subscriber::{JsonlSubscriber, WriterGuard};
+pub use report::{Report, TaskRecord};
+pub use subscriber::{JsonlBuilder, JsonlSubscriber, WriterGuard};
 
-/// The format version written in each `process` line.
-pub const FORMAT_VERSION: u32 = 1;
+/// The environment variable that, by convention, holds the path to write a report to.
+///
+/// [`JsonlSubscriber::from_env`] reads it. Child processes inherit it, so they append to
+/// the same report.
+pub const REPORT_ENV: &str = "TRACKING_REPORT";

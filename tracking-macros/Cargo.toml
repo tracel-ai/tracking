@@ -18,7 +18,8 @@ quote = "1"
 syn = { version = "3", features = ["full"] }
 
 [dev-dependencies]
-tracking.workspace = true
+# Path only, so the first publish of tracking-macros does not need tracking on crates.io.
+tracking = { path = "../tracking" }
 
 [lints]
 workspace = true

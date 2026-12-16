@@ -1,6 +1,6 @@
 [package]
 name = "tracking-core"
-description = "Core types for tracking: the subscriber trait, events and task handles."
+description = "Core types for tracking: the subscriber trait, records, attribute values and task handles."
 keywords = ["progress", "instrumentation", "tracking"]
 categories = ["development-tools::profiling"]
 version.workspace = true
@@ -9,5 +9,20 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Serialize and Deserialize for attribute values, and `value::serde` to turn any
+# `Serialize` type into a value.
+serde = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde.workspace = true

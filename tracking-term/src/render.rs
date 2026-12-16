@@ -1,12 +1,11 @@
-use crate::tree::{Node, Tree};
+use crate::tree::{KEPT_EACH_END, Node, Tree};
 use std::fmt::Write as _;
 use std::time::Duration;
-use tracking_core::event::{Direction, Metric, Outcome, TaskKind};
-use tracking_core::{Progress, TaskId};
+use tracking_core::record::{Better, Metric, Outcome, Output};
+use tracking_core::{Attributes, Progress, TaskId, Value};
 
 /// Finished tasks with more children than this show only the first and last few.
 const FOLD_ABOVE: usize = 8;
-const FOLD_KEPT_EACH_END: usize = 3;
 /// Number of finished children shown under an open task.
 const LIVE_FINISHED_SHOWN: usize = 2;
 const BAR_CELLS: usize = 20;
@@ -32,7 +31,12 @@ pub(crate) fn tree(tree: &Tree, root: TaskId, mode: Mode) -> Vec<String> {
 
 /// A metric recorded with no current task.
 pub(crate) fn loose_metric(metric: &Metric) -> String {
-    format!("= {}", metric_text(metric))
+    one_line(&format!("= {}", metric_text(metric)))
+}
+
+/// An output recorded with no current task.
+pub(crate) fn loose_output(output: &Output) -> String {
+    one_line(&format!("→ {}={}", output.name(), short(output.value())))
 }
 
 fn task(lines: &mut Vec<String>, tree: &Tree, id: TaskId, mode: Mode, branch: &str, indent: &str) {
@@ -41,8 +45,8 @@ fn task(lines: &mut Vec<String>, tree: &Tree, id: TaskId, mode: Mode, branch: &s
     };
     lines.push(format!("{branch}{}", label(node)));
     let entries = match mode {
-        Mode::Live => live_entries(tree, &node.children),
-        Mode::Final => final_entries(&node.children),
+        Mode::Live => live_entries(tree, node),
+        Mode::Final => final_entries(node),
     };
     let count = entries.len();
     for (index, entry) in entries.into_iter().enumerate() {
@@ -62,21 +66,27 @@ fn task(lines: &mut Vec<String>, tree: &Tree, id: TaskId, mode: Mode, branch: &s
     }
 }
 
-/// Open children and the last finished ones, after a count of the hidden ones.
-fn live_entries(tree: &Tree, children: &[TaskId]) -> Vec<Entry> {
-    let is_finished = |task: TaskId| tree.get(task).is_some_and(|node| node.end.is_some());
-    let finished = children.iter().filter(|&&task| is_finished(task)).count();
-    let hidden = finished.saturating_sub(LIVE_FINISHED_SHOWN);
+/// Open children and the last finished ones, after a count of the hidden ones. A child
+/// that ended with tasks still running under it counts as open.
+fn live_entries(tree: &Tree, node: &Node) -> Vec<Entry> {
+    let is_finished = |task: TaskId| tree.is_done(task);
+    let finished = node
+        .children
+        .iter()
+        .filter(|&&task| is_finished(task))
+        .count();
+    let hidden_kept = finished.saturating_sub(LIVE_FINISHED_SHOWN);
+    let hidden = hidden_kept + node.dropped;
 
     let mut entries = Vec::new();
     if hidden > 0 {
         entries.push(Entry::LeftOut(format!("✓ {hidden} done")));
     }
     let mut finished_seen = 0;
-    for &child in children {
+    for &child in &node.children {
         if is_finished(child) {
             finished_seen += 1;
-            if finished_seen <= hidden {
+            if finished_seen <= hidden_kept {
                 continue;
             }
         }
@@ -85,13 +95,16 @@ fn live_entries(tree: &Tree, children: &[TaskId]) -> Vec<Entry> {
     entries
 }
 
-fn final_entries(children: &[TaskId]) -> Vec<Entry> {
-    if children.len() <= FOLD_ABOVE {
+/// Every child, or the first and last few and a count of the rest.
+fn final_entries(node: &Node) -> Vec<Entry> {
+    let children = &node.children;
+    if node.dropped == 0 && children.len() <= FOLD_ABOVE {
         return children.iter().map(|&child| Entry::Task(child)).collect();
     }
-    let head = &children[..FOLD_KEPT_EACH_END];
-    let tail = &children[children.len() - FOLD_KEPT_EACH_END..];
-    let left_out = children.len() - 2 * FOLD_KEPT_EACH_END;
+    let kept = KEPT_EACH_END.min(children.len() / 2);
+    let head = &children[..kept];
+    let tail = &children[children.len() - kept..];
+    let left_out = children.len() + node.dropped - 2 * kept;
 
     let mut entries: Vec<Entry> = head.iter().map(|&child| Entry::Task(child)).collect();
     entries.push(Entry::LeftOut(format!("… {left_out} more")));
@@ -99,16 +112,11 @@ fn final_entries(children: &[TaskId]) -> Vec<Entry> {
     entries
 }
 
-/// `epoch index=2  ✓ 1.20s  ████████░░░░ 40/40  loss 0.31@59  accuracy=0.91 ↑  +1 file`
+/// `file name=users.csv  ✓ 1.20s  ████████░░░░ 40/40  rows=1200  1 event  → table=users`
 fn label(node: &Node) -> String {
     let view = &node.view;
     let mut label = view.name().to_owned();
-    if view.kind() == TaskKind::Measure {
-        label.push_str(" [measured]");
-    }
-    for field in view.fields() {
-        let _ = write!(label, " {}={}", field.name, field.value);
-    }
+    label.push_str(&attributes(&view.attributes()));
     let _ = write!(label, "  {}", status(node));
     if let Some(progress) = progress(view.progress(), view.unit()) {
         let _ = write!(label, "  {progress}");
@@ -116,29 +124,45 @@ fn label(node: &Node) -> String {
     if let Some(message) = view.message() {
         let _ = write!(label, "  · {message}");
     }
-    for series in &node.series {
-        let _ = write!(label, "  {} {}", series.name, number(series.value));
-        if let Some(step) = series.step {
-            let _ = write!(label, "@{step}");
-        }
-    }
     for metric in &node.metrics {
         let _ = write!(label, "  {}", metric_text(metric));
     }
-    match node.artifacts {
+    match node.events {
         0 => {}
-        1 => label.push_str("  +1 file"),
-        files => {
-            let _ = write!(label, "  +{files} files");
+        1 => label.push_str("  1 event"),
+        events => {
+            let _ = write!(label, "  {events} events");
         }
     }
-    label
+    for produced in &node.outputs {
+        let _ = match produced.count {
+            1 => write!(label, "  → {}={}", produced.name, short(&produced.last)),
+            count => write!(label, "  → {} ×{count}", produced.name),
+        };
+    }
+    one_line(&label)
+}
+
+/// ` batch=500 columns=[id, email] retry={…}`.
+fn attributes(attributes: &Attributes) -> String {
+    let mut text = String::new();
+    for (name, value) in attributes.iter() {
+        let _ = write!(text, " {name}={}", short(value));
+    }
+    text
+}
+
+/// A value, with maps shortened to `{…}` to keep one line short.
+fn short(value: &Value) -> String {
+    match value {
+        Value::Map(_) => "{…}".to_owned(),
+        value => value.to_string(),
+    }
 }
 
 fn status(node: &Node) -> String {
     let Some(end) = &node.end else {
-        let running = node.view.started_at().elapsed().unwrap_or_default();
-        return format!("… {}", duration(running));
+        return format!("… {}", duration(node.view.elapsed()));
     };
     let took = duration(end.took);
     match &end.outcome {
@@ -194,39 +218,69 @@ fn duration(duration: Duration) -> String {
     }
 }
 
+/// `latency=3.2 ms ↓`
 fn metric_text(metric: &Metric) -> String {
-    let mut text = format!("{}={}", metric.name, number(metric.value));
-    if let Some(unit) = &metric.unit {
+    let mut text = format!("{}={}", metric.name(), number(metric.value()));
+    if let Some(unit) = metric.unit() {
         let _ = write!(text, " {unit}");
     }
-    match metric.direction {
-        Some(Direction::HigherIsBetter) => text.push_str(" ↑"),
-        Some(Direction::LowerIsBetter) => text.push_str(" ↓"),
+    match metric.better() {
+        Some(Better::Higher) => text.push_str(" ↑"),
+        Some(Better::Lower) => text.push_str(" ↓"),
         None => {}
     }
     text
 }
 
-/// At most four decimals, without trailing zeros: `0.78`, `41.5`, `2`.
+/// Fewer decimals for larger numbers, without trailing zeros: `0.78`, `41.5`, `2`, `47988`,
+/// `NaN`.
 fn number(value: f64) -> String {
-    let fixed = format!("{value:.4}");
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let decimals = match value.abs() {
+        abs if abs >= 1000.0 => return format!("{value:.0}"),
+        abs if abs >= 100.0 => 1,
+        abs if abs >= 10.0 => 2,
+        _ => 4,
+    };
+    let fixed = format!("{value:.decimals$}");
     fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Text on one line: a newline becomes `⏎` and other control characters become spaces, so
+/// a value can't break the tree or the terminal.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c != '\r')
+        .map(|c| match c {
+            '\n' => '⏎',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Mode, number};
     use crate::tree::Tree;
-    use tracking::event::Event;
+    use tracking::record::Record;
     use tracking::subscriber::Capture;
 
     fn tree_of(capture: &Capture) -> Tree {
         let mut tree = Tree::default();
-        for event in capture.events() {
-            match event {
-                Event::Start(view) => tree.start(&view),
-                Event::End(end) => {
+        for record in capture.records() {
+            match record {
+                Record::TaskStart(view) => tree.start(&view),
+                Record::TaskEnd(end) => {
                     tree.end(&end);
+                }
+                Record::Metric(metric) => {
+                    tree.metric(&metric);
+                }
+                Record::Output(output) => {
+                    tree.output(&output);
                 }
                 _ => {}
             }
@@ -238,41 +292,59 @@ mod tests {
     fn live_tree_hides_older_finished_children() {
         let capture = Capture::new();
         let lines = tracking::with_subscriber(capture.clone(), || {
-            let train = tracking::task("train").total(10).entered();
-            train.inc(4);
+            let upload = tracking::task("upload").total(10).entered();
+            upload.inc(4);
             for index in 0..4u64 {
-                tracking::task!("epoch", index = index).start();
+                tracking::task!("shard", index).start();
             }
-            let _open = tracking::task!("epoch", index = 4u64).entered();
-            let root = train.id().unwrap();
+            let _open = tracking::task!("shard", index = 4u64).entered();
+            let root = upload.id().unwrap();
             super::tree(&tree_of(&capture), root, Mode::Live)
         });
         assert_eq!(lines.len(), 5, "{lines:#?}");
-        assert!(lines[0].starts_with("train  … "), "{}", lines[0]);
+        assert!(lines[0].starts_with("upload  … "), "{}", lines[0]);
         assert!(
             lines[0].ends_with("████████░░░░░░░░░░░░ 4/10"),
             "{}",
             lines[0]
         );
         assert_eq!(lines[1], "├─ ✓ 2 done");
-        assert!(lines[2].starts_with("├─ epoch index=2  ✓ "), "{}", lines[2]);
-        assert!(lines[4].starts_with("└─ epoch index=4  … "), "{}", lines[4]);
+        assert!(lines[2].starts_with("├─ shard index=2  ✓ "), "{}", lines[2]);
+        assert!(lines[4].starts_with("└─ shard index=4  … "), "{}", lines[4]);
     }
 
     #[test]
-    fn final_tree_folds_many_children() {
+    fn ended_child_with_running_task_stays_shown() {
         let capture = Capture::new();
         let lines = tracking::with_subscriber(capture.clone(), || {
+            let root = tracking::task("root").start();
+            let first = tracking::task("first").child_of(&root).start();
+            let _running = tracking::task("running").child_of(&first).start();
+            drop(first);
+            for name in ["second", "third"] {
+                tracking::task(name).child_of(&root).start();
+            }
+            super::tree(&tree_of(&capture), root.id().unwrap(), Mode::Live)
+        });
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert!(lines[1].starts_with("├─ first  ✓ "), "{}", lines[1]);
+        assert!(lines[2].starts_with("│  └─ running  … "), "{}", lines[2]);
+    }
+
+    #[test]
+    fn many_finished_children_are_counted() {
+        let capture = Capture::new();
+        let (lines, kept) = tracking::with_subscriber(capture.clone(), || {
             let job = tracking::task("job").start();
             for index in 0..20u64 {
-                tracking::task!("shard", index = index)
-                    .child_of(&job)
-                    .start();
+                tracking::task!("shard", parent = job, index).start();
             }
             let root = job.id().unwrap();
-            drop(job);
-            super::tree(&tree_of(&capture), root, Mode::Final)
+            let tree = tree_of(&capture);
+            let kept = tree.get(root).unwrap().children.len();
+            (super::tree(&tree, root, Mode::Final), kept)
         });
+        assert_eq!(kept, 6);
         assert_eq!(lines.len(), 8, "{lines:#?}");
         assert!(lines[3].starts_with("├─ shard index=2  ✓ "), "{}", lines[3]);
         assert_eq!(lines[4], "├─ … 14 more");
@@ -284,9 +356,68 @@ mod tests {
     }
 
     #[test]
+    fn last_value_of_each_metric() {
+        let capture = Capture::new();
+        let lines = tracking::with_subscriber(capture.clone(), || {
+            let download = tracking::task("download").entered();
+            for chunk in 1..=3 {
+                tracking::metric("speed")
+                    .unit("MB/s")
+                    .record(chunk as f64 * 10.0);
+            }
+            tracking::metric("retries").lower_is_better().record(1.0);
+            super::tree(&tree_of(&capture), download.id().unwrap(), Mode::Live)
+        });
+        assert!(
+            lines[0].ends_with("speed=30 MB/s  retries=1 ↓"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn text_stays_on_one_line() {
+        let capture = Capture::new();
+        let lines = tracking::with_subscriber(capture.clone(), || {
+            let task = tracking::task("run").attr("cmd", "a\tb").entered();
+            task.set_message("first\r\nsecond");
+            tracking::output("log", "one\ntwo").record();
+            super::tree(&tree_of(&capture), task.id().unwrap(), Mode::Live)
+        });
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].starts_with("run cmd=a b  … "), "{}", lines[0]);
+        assert!(
+            lines[0].ends_with("· first⏎second  → log=one⏎two"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn outputs_by_name() {
+        let capture = Capture::new();
+        let lines = tracking::with_subscriber(capture.clone(), || {
+            let build = tracking::task("build").entered();
+            tracking::output("binary", "target/release/app").record();
+            for index in 0..3u64 {
+                tracking::output("shard", index).record();
+            }
+            tracking::output("manifest", tracking::attrs! { version: "1.4" }).record();
+            super::tree(&tree_of(&capture), build.id().unwrap(), Mode::Live)
+        });
+        assert!(
+            lines[0].ends_with("→ binary=target/release/app  → shard ×3  → manifest={…}"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
     fn numbers() {
         assert_eq!(number(0.7799999999999999), "0.78");
         assert_eq!(number(41.5), "41.5");
         assert_eq!(number(2.0), "2");
+        assert_eq!(number(47988.1448), "47988");
+        assert_eq!(number(f64::NAN), "NaN");
     }
 }

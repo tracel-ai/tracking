@@ -1,30 +1,77 @@
-/// Returns a builder for a task with fields.
+/// Returns a builder for a task with attributes.
 ///
-/// `task!("epoch", index = i)` is short for `task("epoch").field("index", i)`.
+/// `task!("shard", index = i)` is short for `task("shard").attr("index", &i)`, and a name
+/// alone, like `task!("load", path)`, records the variable of that name. A name with dots
+/// or dashes is written as a string: `"http.method" = method`. The values are only evaluated
+/// when a subscriber is installed.
+///
+/// `parent = task` right after the name sets the parent, like
+/// [`child_of`](crate::TaskBuilder::child_of). It has to come first, because the parent
+/// decides whether the task is enabled. An attribute named `parent` is written as a
+/// string: `"parent" = value`.
 ///
 /// ```
-/// let backend = "cuda";
-/// for epoch in 0..3u64 {
-///     let _epoch = tracking::task!("epoch", index = epoch, backend = backend).entered();
+/// let bucket = "s3://exports";
+/// let upload = tracking::task("upload").start();
+/// for index in 0..3u64 {
+///     let _shard = tracking::task!("shard", parent = upload, index, bucket).entered();
 /// }
 /// ```
 #[macro_export]
 macro_rules! task {
-    ($name:expr $(, $field:ident = $value:expr)* $(,)?) => {
-        $crate::task($name) $( .field(::core::stringify!($field), $value) )*
+    (@attrs $builder:expr;) => { $builder };
+    (@attrs $builder:expr; $key:ident = $value:expr $(, $($rest:tt)*)?) => {
+        $crate::task!(@attrs $builder.attr(::core::stringify!($key), &$value); $($($rest)*)?)
     };
+    (@attrs $builder:expr; $key:literal = $value:expr $(, $($rest:tt)*)?) => {
+        $crate::task!(@attrs $builder.attr($key, &$value); $($($rest)*)?)
+    };
+    (@attrs $builder:expr; $key:ident $(, $($rest:tt)*)?) => {
+        $crate::task!(@attrs $builder.attr(::core::stringify!($key), &$key); $($($rest)*)?)
+    };
+    ($name:expr, parent = $parent:expr $(,)?) => {
+        $crate::task($name).child_of(&$parent)
+    };
+    ($name:expr, parent = $parent:expr, $($attrs:tt)+) => {{
+        let builder = $crate::task($name).child_of(&$parent);
+        if builder.is_disabled() {
+            builder
+        } else {
+            $crate::task!(@attrs builder; $($attrs)+)
+        }
+    }};
+    ($name:expr $(,)?) => {
+        $crate::task($name)
+    };
+    ($name:expr, $($attrs:tt)+) => {{
+        let builder = $crate::task($name);
+        if builder.is_disabled() {
+            builder
+        } else {
+            $crate::task!(@attrs builder; $($attrs)+)
+        }
+    }};
 }
 
-/// Returns a builder for a measured region with fields.
+/// Builds [`Attributes`](crate::Attributes), to nest them in another attribute.
 ///
-/// `measure!("matmul", size = n)` is short for `measure("matmul").field("size", n)`.
+/// Keys are names or strings, and values are anything that implements
+/// [`ToValue`](crate::ToValue), including other `attrs!`.
 ///
 /// ```
-/// let _matmul = tracking::measure!("matmul", size = 4096u64).entered();
+/// let _deploy = tracking::task("deploy")
+///     .attr("service", "api")
+///     .attr("rollout", tracking::attrs! { strategy: "canary", steps: [10, 50, 100] })
+///     .entered();
 /// ```
 #[macro_export]
-macro_rules! measure {
-    ($name:expr $(, $field:ident = $value:expr)* $(,)?) => {
-        $crate::measure($name) $( .field(::core::stringify!($field), $value) )*
-    };
+macro_rules! attrs {
+    (@key $key:ident) => { ::core::stringify!($key) };
+    (@key $key:literal) => { $key };
+    ($($key:tt : $value:expr),* $(,)?) => {{
+        #[allow(unused_mut)]
+        let mut attributes = $crate::Attributes::new();
+        $( attributes.insert($crate::attrs!(@key $key), &$value); )*
+        attributes
+    }};
 }

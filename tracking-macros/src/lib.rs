@@ -16,59 +16,64 @@ use syn::{Block, Expr, ItemFn, LitBool, ReturnType, Token, Type, parse_macro_inp
 /// is current while the function runs, so tasks started in the function nest under it.
 ///
 /// ```
-/// #[tracking::instrument(fields(path))]
+/// #[tracking::instrument(attrs(path))]
 /// fn load(path: &str) -> std::io::Result<String> {
 ///     std::fs::read_to_string(path)
 /// }
 /// ```
 ///
-/// If the function returns a `Result`, the task fails when it returns `Err`, with the
-/// error's `Display` output as the reason. The return type counts as a `Result` if its
-/// last path segment is `Result`, like `io::Result<()>` or `anyhow::Result<()>`.
+/// If the function returns a `Result`, the task fails when it returns `Err`. The reason is
+/// the error's `Display` output, or its `Debug` output if it has no `Display`, or its type's
+/// name if it has neither. In a generic function, the bounds on the error type decide which,
+/// not the type it is called with: with `E: Debug`, the reason is the `Debug` output even
+/// for an error that has `Display`. The return type counts as a `Result` if its last path
+/// segment is `Result`, like `io::Result<()>` or `anyhow::Result<()>`.
 ///
 /// # Options
 ///
 /// - `name = "..."` names the task. The default is the function's name.
-/// - `fields(arg, key = expr)` adds fields. `arg` records the argument `arg`, and
-///   `key = expr` records an expression. A value can be a number, a boolean, a string or a
-///   path, or a reference to one. Fields are only evaluated when a subscriber is installed.
+/// - `attrs(arg, key = expr)` adds attributes. `arg` records the argument `arg`, and
+///   `key = expr` records an expression. A value is anything that implements
+///   `tracking::ToValue`, or a reference to one: numbers, booleans, strings, paths, lists
+///   and maps. Attributes are only evaluated when a subscriber is installed.
 /// - `total = expr` sets the total number of steps. Call `tracking::inc` in the body to
-///   advance it. `unit = "..."` sets the unit of the steps, like `"B"` for bytes.
-/// - `measure` makes the task a measured region.
+///   advance it. A negative total leaves it unknown. `unit = "..."` sets the unit of the
+///   steps, like `"B"` for bytes.
 /// - `parent = expr` makes the task a child of the task `expr` instead of the current
 ///   task.
 /// - `ret(metric = "...")` records the return value as a metric of the task. It also takes
 ///   `unit = "..."` and `higher_is_better` or `lower_is_better`. The value can be a number,
-///   or a `Duration`, which is recorded in seconds. If the function returns a `Result`, the
-///   `Ok` value is recorded.
-/// - `err` handles the return value as a `Result`, for an alias with another name.
-///   `err = false` stops `Err` from failing the task.
+///   or a `Duration`, which is recorded in seconds.
+/// - `ret(output = "...")` records the return value as an output of the task: something it
+///   produced, like a path, a URL or an id. The value is anything that implements
+///   `tracking::ToValue`.
+///
+///   With either, if the function returns a `Result`, the `Ok` value is recorded.
+/// - `result` handles the return value as a `Result`, for an alias with another name.
+///   `result = false` stops `Err` from failing the task. `ret` still records only the `Ok`
+///   value.
 ///
 /// ```
+/// use std::path::PathBuf;
 /// use std::time::{Duration, Instant};
 ///
-/// # struct Dataset;
-/// # impl Dataset {
-/// #     fn len(&self) -> usize { 3 }
-/// #     fn iter(&self) -> impl Iterator<Item = u32> { 0..3 }
-/// # }
-/// # fn step(_: u32) -> Result<(), std::io::Error> { Ok(()) }
-/// #[tracking::instrument(name = "epoch", fields(index = epoch), total = data.len())]
-/// fn train_epoch(data: &Dataset, epoch: u64) -> Result<(), std::io::Error> {
-///     for batch in data.iter() {
-///         step(batch)?;
+/// # fn import(_: &str) -> std::io::Result<()> { Ok(()) }
+/// #[tracking::instrument(name = "import", attrs(files = files.len()), total = files.len())]
+/// fn import_all(files: &[&str]) -> std::io::Result<()> {
+///     for file in files {
+///         import(file)?;
 ///         tracking::inc(1);
 ///     }
 ///     Ok(())
 /// }
 ///
-/// #[tracking::instrument(ret(metric = "accuracy", higher_is_better))]
-/// fn evaluate(data: &Dataset) -> f64 {
-///     0.93
+/// #[tracking::instrument(attrs(target), ret(output = "binary"))]
+/// fn build(target: &str) -> std::io::Result<PathBuf> {
+///     Ok(PathBuf::from(format!("target/{target}/release/app")))
 /// }
 ///
-/// #[tracking::instrument(measure, fields(size), ret(metric = "time", unit = "s", lower_is_better))]
-/// fn bench_matmul(size: usize) -> Duration {
+/// #[tracking::instrument(attrs(url), ret(metric = "latency", unit = "s", lower_is_better))]
+/// fn ping(url: &str) -> Duration {
 ///     let start = Instant::now();
 ///     // ...
 ///     start.elapsed()
@@ -81,12 +86,12 @@ use syn::{Block, Expr, ItemFn, LitBool, ReturnType, Token, Type, parse_macro_inp
 /// task that is current then, and it is current whenever the future is polled. If the
 /// future is dropped before it finishes, the task ends as cancelled. A future
 /// that is awaited where it is created gets the caller's task as its parent. To keep that
-/// parent for a future spawned elsewhere, instrument it with `in_current_task`:
+/// parent for a future spawned elsewhere, run it with `in_current_task`:
 ///
 /// ```
-/// use tracking::Instrument;
+/// use tracking::TrackFuture;
 ///
-/// #[tracking::instrument(fields(url))]
+/// #[tracking::instrument(attrs(url))]
 /// async fn download(url: &str) -> Result<Vec<u8>, std::io::Error> {
 ///     Ok(Vec::new())
 /// }
@@ -108,91 +113,106 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
 #[derive(Default)]
 struct Options {
     name: Option<Expr>,
-    fields: Vec<(String, Expr)>,
+    attrs: Vec<(String, Expr)>,
     total: Option<Expr>,
     unit: Option<Expr>,
     parent: Option<Expr>,
-    measure: bool,
-    err: Option<bool>,
+    result: Option<bool>,
     ret: Option<Ret>,
 }
 
-struct Ret {
-    metric: Expr,
-    unit: Option<Expr>,
-    direction: Option<Ident>,
+/// What the return value is recorded as.
+enum Ret {
+    Metric {
+        name: Expr,
+        unit: Option<Expr>,
+        direction: Option<Ident>,
+    },
+    Output {
+        name: Expr,
+    },
 }
 
 impl Options {
     fn parse(&mut self, meta: ParseNestedMeta) -> syn::Result<()> {
         let Some(key) = meta.path.get_ident() else {
-            return Err(meta.error("expected an option, like `name` or `fields`"));
+            return Err(meta.error("expected an option, like `name` or `attrs`"));
         };
         match key.to_string().as_str() {
             "name" => set(&meta, &mut self.name, meta.value()?.parse()?),
             "total" => set(&meta, &mut self.total, meta.value()?.parse()?),
             "unit" => set(&meta, &mut self.unit, meta.value()?.parse()?),
             "parent" => set(&meta, &mut self.parent, meta.value()?.parse()?),
-            "measure" => {
-                self.measure = true;
-                Ok(())
-            }
-            "err" => {
+            "result" => {
                 let on = if meta.input.peek(Token![=]) {
                     meta.value()?.parse::<LitBool>()?.value
                 } else {
                     true
                 };
-                set(&meta, &mut self.err, on)
+                set(&meta, &mut self.result, on)
             }
-            "fields" => meta.parse_nested_meta(|field| {
-                let ident = field.path.require_ident()?;
-                let value = if field.input.peek(Token![=]) {
-                    field.value()?.parse()?
+            "attrs" => meta.parse_nested_meta(|attr| {
+                let ident = attr.path.require_ident()?;
+                let value = if attr.input.peek(Token![=]) {
+                    attr.value()?.parse()?
                 } else {
                     syn::parse_quote!(#ident)
                 };
-                self.fields.push((ident.unraw().to_string(), value));
+                self.attrs.push((ident.unraw().to_string(), value));
                 Ok(())
             }),
             "ret" => {
                 if !meta.input.peek(token::Paren) {
-                    return Err(meta.error("expected `ret(metric = \"...\")`"));
+                    return Err(
+                        meta.error("expected `ret(metric = \"...\")` or `ret(output = \"...\")`")
+                    );
                 }
                 let ret = parse_ret(&meta)?;
                 set(&meta, &mut self.ret, ret)
             }
-            _ => Err(meta.error(
-                "expected `name`, `fields`, `total`, `unit`, `measure`, `parent`, `ret` or `err`",
-            )),
+            _ => Err(meta
+                .error("expected `name`, `attrs`, `total`, `unit`, `parent`, `ret` or `result`")),
         }
     }
 }
 
 fn parse_ret(meta: &ParseNestedMeta) -> syn::Result<Ret> {
     let mut metric = None;
+    let mut output = None;
     let mut unit = None;
     let mut direction = None;
     meta.parse_nested_meta(|option| {
         let path = &option.path;
         if path.is_ident("metric") {
             set(&option, &mut metric, option.value()?.parse()?)
+        } else if path.is_ident("output") {
+            set(&option, &mut output, option.value()?.parse()?)
         } else if path.is_ident("unit") {
             set(&option, &mut unit, option.value()?.parse()?)
         } else if path.is_ident("higher_is_better") || path.is_ident("lower_is_better") {
             set(&option, &mut direction, path.require_ident()?.clone())
         } else {
-            Err(option.error("expected `metric`, `unit`, `higher_is_better` or `lower_is_better`"))
+            Err(option.error(
+                "expected `metric`, `output`, `unit`, `higher_is_better` or `lower_is_better`",
+            ))
         }
     })?;
-    let Some(metric) = metric else {
-        return Err(meta.error("expected a metric name, like `ret(metric = \"accuracy\")`"));
-    };
-    Ok(Ret {
-        metric,
-        unit,
-        direction,
-    })
+    match (metric, output) {
+        (Some(name), None) => Ok(Ret::Metric {
+            name,
+            unit,
+            direction,
+        }),
+        (None, Some(name)) if unit.is_none() && direction.is_none() => Ok(Ret::Output { name }),
+        (None, Some(_)) => {
+            Err(meta
+                .error("`unit`, `higher_is_better` and `lower_is_better` are only for `metric`"))
+        }
+        (Some(_), Some(_)) => Err(meta.error("expected either `metric` or `output`, not both")),
+        (None, None) => Err(meta.error(
+            "expected a name, like `ret(metric = \"latency\")` or `ret(output = \"image\")`",
+        )),
+    }
 }
 
 fn set<T>(meta: &ParseNestedMeta, slot: &mut Option<T>, value: T) -> syn::Result<()> {
@@ -216,11 +236,15 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
         ReturnType::Type(_, ty) => Some(&**ty),
         ReturnType::Default => None,
     };
-    let err = options.err.unwrap_or_else(|| output.is_some_and(is_result));
-    if err && output.is_none() {
+    let named_result = output.is_some_and(is_result);
+    // Whether `Err` fails the task.
+    let result = options.result.unwrap_or(named_result);
+    // Whether only the `Ok` value is recorded. `result = false` keeps this.
+    let unwrap_ok = result || named_result;
+    if result && output.is_none() {
         return Err(syn::Error::new(
             sig.ident.span(),
-            "`err` needs a function that returns a `Result`",
+            "`result` needs a function that returns a `Result`",
         ));
     }
 
@@ -234,12 +258,12 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
     let cancel = Ident::new("__tracking_cancel", Span::mixed_site());
     let block = &function.block;
 
-    let body = if !err && options.ret.is_none() {
+    let body = if !result && options.ret.is_none() {
         if is_async {
             quote! {
                 let #task = #builder.start();
                 let #cancel = ::tracking::__private::CancelOnDrop::new(&#task);
-                let #ret = ::tracking::Instrument::instrument(async move #block, #task).await;
+                let #ret = ::tracking::TrackFuture::in_task(async move #block, #task).await;
                 #cancel.finish();
                 #ret
             }
@@ -252,13 +276,13 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
     } else {
         // `impl Trait` can't be written as the type of a variable.
         let annotation = output.filter(|ty| !mentions_impl(ty.to_token_stream()));
-        let finish = finish(&options, err, &task, &ret, output);
+        let finish = finish(&options, (result, unwrap_ok), &task, &ret, output);
         if is_async {
             let annotation = annotation.map(|ty| quote!(: #ty));
             quote! {
                 let #task = #builder.start();
                 let #cancel = ::tracking::__private::CancelOnDrop::new(&#task);
-                let #ret #annotation = ::tracking::Instrument::instrument(
+                let #ret #annotation = ::tracking::TrackFuture::in_task(
                     async move #block,
                     ::core::clone::Clone::clone(&#task),
                 )
@@ -284,11 +308,7 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
 
 fn builder(options: &Options, name: TokenStream2) -> TokenStream2 {
     let builder = Ident::new("__tracking_builder", Span::mixed_site());
-    let start = if options.measure {
-        quote!(::tracking::measure(#name))
-    } else {
-        quote!(::tracking::task(#name))
-    };
+    let start = quote!(::tracking::task(#name));
     let parent = options
         .parent
         .as_ref()
@@ -297,29 +317,34 @@ fn builder(options: &Options, name: TokenStream2) -> TokenStream2 {
         .unit
         .as_ref()
         .map(|unit| quote_spanned!(unit.span()=> .unit(#unit)));
-    let fields = options.fields.iter().map(|(key, value)| {
-        quote_spanned!(value.span()=> .field(#key, ::tracking::__private::value(&#value)))
-    });
-    let total = options
-        .total
-        .as_ref()
-        .map(|total| quote_spanned!(total.span()=> .total(::tracking::__private::total(#total))));
-    if options.fields.is_empty() && options.total.is_none() {
+    let attrs = options
+        .attrs
+        .iter()
+        .map(|(key, value)| quote_spanned!(value.span()=> .attr(#key, &#value)));
+    let enabled = match &options.total {
+        Some(total) => {
+            quote_spanned!(total.span()=> ::tracking::__private::total(#builder, #total))
+        }
+        None => quote!(#builder),
+    };
+    if options.attrs.is_empty() && options.total.is_none() {
         return quote!(#start #parent #unit);
     }
     quote! {{
-        let mut #builder = #start #parent #unit;
-        if !#builder.is_disabled() {
-            #builder = #builder #(#fields)* #total;
+        let #builder = #start #parent #unit;
+        if #builder.is_disabled() {
+            #builder
+        } else {
+            let #builder = #builder #(#attrs)*;
+            #enabled
         }
-        #builder
     }}
 }
 
-/// Returns the code that fails the task or records the return value as a metric.
+/// Returns the code that fails the task or records the return value.
 fn finish(
     options: &Options,
-    err: bool,
+    (result, unwrap_ok): (bool, bool),
     task: &Ident,
     ret: &Ident,
     output: Option<&Type>,
@@ -327,21 +352,34 @@ fn finish(
     let span = output.map_or_else(Span::call_site, |ty| ty.span());
     let value = Ident::new("value", Span::mixed_site());
     let error = Ident::new("error", Span::mixed_site());
-    let record = options.ret.as_ref().map(|metric| {
-        let Ret {
-            metric,
+    let record = options.ret.as_ref().map(|ret| match ret {
+        Ret::Metric {
+            name,
             unit,
             direction,
-        } = metric;
-        let unit = unit.as_ref().map(|unit| quote!(.unit(#unit)));
-        let direction = direction.as_ref().map(|direction| quote!(.#direction()));
-        quote_spanned! {span=>
-            #task.metric(#metric) #unit #direction
-                .record(::tracking::__private::metric(#value));
+        } => {
+            let unit = unit.as_ref().map(|unit| quote!(.unit(#unit)));
+            let direction = direction.as_ref().map(|direction| quote!(.#direction()));
+            quote_spanned! {span=>
+                #task.metric(#name) #unit #direction
+                    .record(::tracking::__private::metric(#value));
+            }
         }
+        Ret::Output { name } => quote_spanned! {span=>
+            #task.output(#name, #value).record();
+        },
     });
-    let fail = quote_spanned!(span=> ::tracking::__private::fail(&#task, #error););
-    match (err, record) {
+    let fail = quote_spanned! {span=>
+        #[allow(unused_imports)]
+        use ::tracking::__private::{ByDebug as _, ByDisplay as _, ByType as _};
+        ::tracking::__private::fail(&#task, (&&&::tracking::__private::Reason(#error)).reason());
+    };
+    match (result, record) {
+        (false, Some(record)) if unwrap_ok => quote! {
+            if let ::core::result::Result::Ok(#value) = &#ret {
+                #record
+            }
+        },
         (true, Some(record)) => quote! {
             match &#ret {
                 ::core::result::Result::Ok(#value) => { #record }

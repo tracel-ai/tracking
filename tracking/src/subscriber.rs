@@ -10,31 +10,31 @@
 //! tracking::with_subscriber((capture.clone(), disabled), || {
 //!     let _task = tracking::task("work").entered();
 //! });
-//! assert_eq!(capture.events().len(), 2);
+//! assert_eq!(capture.records().len(), 2);
 //! ```
 
 pub use tracking_core::subscriber::*;
 
 use std::sync::{Arc, Mutex, PoisonError};
-use tracking_core::event::Event;
+use tracking_core::record::Record;
 
-/// A subscriber that stores every event, for tests.
+/// A subscriber that stores every record, for tests.
 ///
-/// Clones share the same events.
+/// Clones share the same records.
 ///
 /// ```
-/// use tracking::event::Event;
+/// use tracking::record::Record;
 /// use tracking::subscriber::Capture;
 ///
 /// let capture = Capture::new();
 /// tracking::with_subscriber(capture.clone(), || {
 ///     tracking::task("load").start();
 /// });
-/// assert!(matches!(&capture.events()[0], Event::Start(task) if task.name() == "load"));
+/// assert!(matches!(&capture.records()[0], Record::TaskStart(task) if task.name() == "load"));
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct Capture {
-    events: Arc<Mutex<Vec<Event>>>,
+    records: Arc<Mutex<Vec<Record>>>,
 }
 
 impl Capture {
@@ -43,9 +43,9 @@ impl Capture {
         Capture::default()
     }
 
-    /// Returns the events received so far.
-    pub fn events(&self) -> Vec<Event> {
-        self.events
+    /// Returns the records received so far.
+    pub fn records(&self) -> Vec<Record> {
+        self.records
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -53,8 +53,8 @@ impl Capture {
 }
 
 impl Subscriber for Capture {
-    fn on_event(&self, event: &Event) {
-        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        events.push(event.clone());
+    fn on_record(&self, record: &Record) {
+        let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        records.push(record.clone());
     }
 }

@@ -5,14 +5,14 @@ use tracking_core::{EnteredTask, Task, TaskBuilder};
 /// Runs a loop inside a task.
 ///
 /// ```
-/// use tracking::IteratorExt;
+/// use tracking::TrackIterator;
 ///
 /// for shard in ["a", "b", "c"].iter().track("shards") {
 ///     // The task is current here, so tasks started in the loop nest under it.
-///     let _write = tracking::task!("write", shard = *shard).entered();
+///     let _write = tracking::task!("write", shard).entered();
 /// }
 /// ```
-pub trait IteratorExt: Iterator + Sized {
+pub trait TrackIterator: Iterator + Sized {
     /// Starts a task named `name` and makes it current until the iterator is dropped.
     ///
     /// Each item counts as one step, done when the next item is requested. The total is
@@ -21,12 +21,12 @@ pub trait IteratorExt: Iterator + Sized {
         self.track_with(TaskBuilder::new(name))
     }
 
-    /// Like [`track`](IteratorExt::track), but starts the task from a builder.
+    /// Like [`track`](TrackIterator::track), but starts the task from a builder.
     ///
     /// The builder's total is kept if it has one.
     ///
     /// ```
-    /// use tracking::IteratorExt;
+    /// use tracking::TrackIterator;
     ///
     /// let even = (0..100).filter(|n| n % 2 == 0);
     /// for n in even.track_with(tracking::task!("even", limit = 100).total(50)) {
@@ -38,7 +38,7 @@ pub trait IteratorExt: Iterator + Sized {
         if task.progress().total.is_none() {
             if let (low, Some(high)) = self.size_hint() {
                 if low == high {
-                    task.set_total(low as u64);
+                    task.set_total(Some(low as u64));
                 }
             }
         }
@@ -50,12 +50,14 @@ pub trait IteratorExt: Iterator + Sized {
     }
 }
 
-impl<I: Iterator> IteratorExt for I {}
+impl<I: Iterator> TrackIterator for I {}
 
-/// An iterator running inside a task. Returned by [`IteratorExt::track`].
+/// An iterator running inside a task. Returned by [`TrackIterator::track`].
 ///
-/// It can't be sent to another thread, because the task is current on the thread that
-/// created it.
+/// The task is current from the moment the iterator is created, on the thread that created
+/// it, so the iterator can't be sent to another thread or held across an `.await` in a
+/// future that must be `Send`. Two tracked iterators zipped together nest one task under the
+/// other.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Debug)]
 pub struct Tracked<I> {

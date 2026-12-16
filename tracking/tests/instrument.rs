@@ -1,8 +1,8 @@
-//! Tests of `#[instrument]` and `IteratorExt`.
+//! Tests of `#[instrument]` and `TrackIterator`.
 
 mod common;
 
-use common::{block_on, named, outcome, started};
+use common::{attrs, block_on, failed, metrics, named, outcome, progress, started, string};
 use std::future::{self, Future};
 use std::num::ParseIntError;
 use std::panic::{self, AssertUnwindSafe};
@@ -11,23 +11,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use tracking::event::{Direction, Event, Metric, Outcome, TaskKind};
+use tracking::record::{Better, Outcome, Record};
 use tracking::subscriber::Capture;
-use tracking::{IteratorExt, Progress, Task, TaskId, Value, with_subscriber};
-
-fn metrics(events: &[Event]) -> Vec<Metric> {
-    let metrics = events.iter().filter_map(|event| match event {
-        Event::Metric(metric) => Some(metric.clone()),
-        _ => None,
-    });
-    metrics.collect()
-}
-
-fn failed(reason: &str) -> Option<Outcome> {
-    Some(Outcome::Failed {
-        reason: reason.to_owned(),
-    })
-}
+use tracking::{Task, TaskId, TrackIterator, Value, with_subscriber};
 
 #[tracking::instrument]
 fn leaf() -> Option<TaskId> {
@@ -46,7 +32,7 @@ fn nests_under_caller() {
         let _job = tracking::task("job").entered();
         branch()
     });
-    let views = started(&capture.events());
+    let views = started(&capture.records());
     let job = named(&views, "job");
     let branch = named(&views, "branch");
     let leaf = named(&views, "leaf");
@@ -57,7 +43,7 @@ fn nests_under_caller() {
 
 #[tracking::instrument(
     name = "epoch",
-    fields(index, path, label = name.as_str()),
+    attrs(index, path, label = name.as_str(), sizes = [items.len(), 1]),
     total = items.len(),
     unit = "items"
 )]
@@ -69,30 +55,25 @@ fn epoch(index: u64, path: &Path, name: String, items: &[u32]) -> String {
 }
 
 #[test]
-fn fields_and_total() {
+fn attrs_and_total() {
     let capture = Capture::new();
     with_subscriber(capture.clone(), || {
         epoch(2, Path::new("data"), "first".to_owned(), &[1, 2, 3]);
     });
-    let view = started(&capture.events()).pop().unwrap();
+    let view = started(&capture.records()).pop().unwrap();
     assert_eq!(view.name(), "epoch");
     assert_eq!(view.unit(), Some("items"));
-    let fields: Vec<_> = view
-        .fields()
-        .iter()
-        .map(|field| (&*field.name, field.value.clone()))
-        .collect();
-    let expected = [
-        ("index", Value::U64(2)),
-        ("path", Value::from("data")),
-        ("label", Value::from("first")),
+    let expected = vec![
+        ("index".to_owned(), Value::U64(2)),
+        ("path".to_owned(), string("data")),
+        ("label".to_owned(), string("first")),
+        (
+            "sizes".to_owned(),
+            Value::List(vec![Value::U64(3), Value::U64(1)]),
+        ),
     ];
-    assert_eq!(fields, expected);
-    let done = Progress {
-        done: 3,
-        total: Some(3),
-    };
-    assert_eq!(view.progress(), done);
+    assert_eq!(attrs(&view), expected);
+    assert_eq!(progress(view.progress()), (3, Some(3)));
 }
 
 static EVALUATED: AtomicU32 = AtomicU32::new(0);
@@ -101,11 +82,11 @@ fn count() -> u32 {
     EVALUATED.fetch_add(1, Ordering::Relaxed)
 }
 
-#[tracking::instrument(fields(n = count()), total = count())]
+#[tracking::instrument(attrs(n = count()), total = count())]
 fn counted() {}
 
 #[test]
-fn fields_skipped_without_subscriber() {
+fn attrs_skipped_without_subscriber() {
     counted();
     assert_eq!(EVALUATED.load(Ordering::Relaxed), 0);
     with_subscriber(Capture::new(), counted);
@@ -129,10 +110,10 @@ fn err_fails_task() {
         assert_eq!(parse(""), Ok(0));
         assert!(parse("x").is_err());
     });
-    let events = capture.events();
-    let outcomes: Vec<_> = started(&events)
+    let records = capture.records();
+    let outcomes: Vec<_> = started(&records)
         .iter()
-        .map(|view| outcome(&events, view.id()))
+        .map(|view| outcome(&records, view.id()))
         .collect();
     let expected = [
         Some(Outcome::Succeeded),
@@ -149,38 +130,38 @@ fn alias() -> Checked<()> {
     Err("unchecked".to_owned())
 }
 
-#[tracking::instrument(err)]
-fn alias_with_err() -> Checked<()> {
+#[tracking::instrument(result)]
+fn alias_with_result() -> Checked<()> {
     Err("checked".to_owned())
 }
 
-#[tracking::instrument(err = false)]
+#[tracking::instrument(result = false)]
 fn expected_err() -> Result<(), String> {
     Err("expected".to_owned())
 }
 
 #[test]
-fn err_option() {
+fn result_option() {
     let capture = Capture::new();
     with_subscriber(capture.clone(), || {
         let _ = alias();
-        let _ = alias_with_err();
+        let _ = alias_with_result();
         let _ = expected_err();
     });
-    let events = capture.events();
-    let views = started(&events);
-    let outcome = |name| outcome(&events, named(&views, name).id());
+    let records = capture.records();
+    let views = started(&records);
+    let outcome = |name| outcome(&records, named(&views, name).id());
     assert_eq!(outcome("alias"), Some(Outcome::Succeeded));
-    assert_eq!(outcome("alias_with_err"), failed("checked"));
+    assert_eq!(outcome("alias_with_result"), failed("checked"));
     assert_eq!(outcome("expected_err"), Some(Outcome::Succeeded));
 }
 
-#[tracking::instrument(ret(metric = "accuracy", higher_is_better))]
+#[tracking::instrument(ret(metric = "hit_rate", higher_is_better))]
 fn evaluate() -> f64 {
     0.75
 }
 
-#[tracking::instrument(measure, ret(metric = "time", unit = "s", lower_is_better))]
+#[tracking::instrument(ret(metric = "time", unit = "s", lower_is_better))]
 fn bench() -> Duration {
     Duration::from_millis(1500)
 }
@@ -202,23 +183,78 @@ fn ret_records_metric() {
         let _ = count_lines("a\nb");
         let _ = count_lines("");
     });
-    let events = capture.events();
-    let views = started(&events);
-    let metrics = metrics(&events);
+    let records = capture.records();
+    let views = started(&records);
+    let metrics = metrics(&records);
     let recorded: Vec<_> = metrics
         .iter()
-        .map(|metric| (&*metric.name, metric.value, metric.direction))
+        .map(|metric| (metric.name(), metric.value(), metric.better()))
         .collect();
     let expected = [
-        ("accuracy", 0.75, Some(Direction::HigherIsBetter)),
-        ("time", 1.5, Some(Direction::LowerIsBetter)),
+        ("hit_rate", 0.75, Some(Better::Higher)),
+        ("time", 1.5, Some(Better::Lower)),
         ("count", 2.0, None),
     ];
     assert_eq!(recorded, expected);
-    assert_eq!(metrics[0].task, Some(views[0].id()));
-    assert_eq!(metrics[1].unit.as_deref(), Some("s"));
-    assert_eq!(views[1].kind(), TaskKind::Measure);
-    assert_eq!(outcome(&events, views[3].id()), failed("empty"));
+    assert_eq!(metrics[0].task(), Some(views[0].id()));
+    assert_eq!(metrics[1].unit(), Some("s"));
+    assert_eq!(outcome(&records, views[3].id()), failed("empty"));
+}
+
+#[tracking::instrument(ret(output = "archive"))]
+fn package(name: &str) -> Result<String, String> {
+    match name {
+        "" => Err("no name".to_owned()),
+        name => Ok(format!("{name}.tar.gz")),
+    }
+}
+
+#[test]
+fn ret_records_output() {
+    let capture = Capture::new();
+    with_subscriber(capture.clone(), || {
+        let _ = package("app");
+        let _ = package("");
+    });
+    let outputs: Vec<(String, Value)> = capture
+        .records()
+        .iter()
+        .filter_map(|record| match record {
+            Record::Output(output) => Some((output.name().to_owned(), output.value().clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        [("archive".to_owned(), Value::String("app.tar.gz".to_owned()))]
+    );
+}
+
+#[tracking::instrument(result = false, ret(output = "archive"))]
+fn package_or_skip(name: &str) -> Result<String, String> {
+    match name {
+        "" => Err("no name".to_owned()),
+        name => Ok(format!("{name}.tar.gz")),
+    }
+}
+
+#[test]
+fn result_false_records_ok() {
+    let capture = Capture::new();
+    with_subscriber(capture.clone(), || {
+        let _ = package_or_skip("app");
+        let _ = package_or_skip("");
+    });
+    let records = capture.records();
+    let outputs = records
+        .iter()
+        .filter(|record| matches!(record, Record::Output(_)))
+        .count();
+    let views = started(&records);
+    assert_eq!(
+        (outputs, outcome(&records, views[1].id())),
+        (1, Some(Outcome::Succeeded))
+    );
 }
 
 #[tracking::instrument(parent = job)]
@@ -232,7 +268,7 @@ fn parent_option() {
         let _other = tracking::task("other").entered();
         work(&job);
     });
-    let views = started(&capture.events());
+    let views = started(&capture.records());
     let job = named(&views, "job").id();
     assert_eq!(named(&views, "work").parent(), Some(job));
 }
@@ -243,7 +279,7 @@ struct Counter {
 }
 
 impl Counter {
-    #[tracking::instrument(fields(id = self.id))]
+    #[tracking::instrument(attrs(id = self.id))]
     fn add(&mut self, delta: u32) -> Result<&mut u32, String> {
         if delta == 0 {
             return Err("nothing to add".to_owned());
@@ -252,7 +288,7 @@ impl Counter {
         Ok(&mut self.value)
     }
 
-    #[tracking::instrument(err)]
+    #[tracking::instrument(result)]
     fn evens(&self) -> Result<impl Iterator<Item = u32>, String> {
         if self.value > 100 {
             return Err("too many".to_owned());
@@ -270,13 +306,13 @@ fn methods() {
         assert_eq!(counter.value, 4);
         assert_eq!(counter.evens().unwrap().count(), 2);
     });
-    let events = capture.events();
-    let views = started(&events);
-    assert_eq!(views[0].fields()[0].value, Value::U64(7));
-    assert_eq!(outcome(&events, views[1].id()), Some(Outcome::Succeeded));
+    let records = capture.records();
+    let views = started(&records);
+    assert_eq!(attrs(&views[0]), [("id".to_owned(), Value::U64(7))]);
+    assert_eq!(outcome(&records, views[1].id()), Some(Outcome::Succeeded));
 }
 
-#[tracking::instrument(fields(n))]
+#[tracking::instrument(attrs(n))]
 async fn fetch(n: u32) -> Result<u32, ParseIntError> {
     let text = future::ready(n.to_string()).await;
     let parsed: u32 = text.parse()?;
@@ -287,7 +323,7 @@ async fn fetch(n: u32) -> Result<u32, ParseIntError> {
     Ok(parsed)
 }
 
-#[tracking::instrument(fields(url))]
+#[tracking::instrument(attrs(url))]
 async fn download(url: String) -> usize {
     future::ready(url).await.len()
 }
@@ -306,8 +342,8 @@ fn async_fn() {
         assert!(block_on(fetch(0)).is_err());
         assert_eq!(block_on(download("data".to_owned())), 4);
     });
-    let events = capture.events();
-    let views = started(&events);
+    let records = capture.records();
+    let views = started(&records);
     let job = named(&views, "job").id();
     let twice = named(&views, "fetch_twice").id();
     assert_eq!(named(&views, "fetch_twice").parent(), Some(job));
@@ -316,9 +352,9 @@ fn async_fn() {
     assert_eq!(fetches[2].parent(), Some(job));
     assert_eq!(named(&views, "inner").parent(), Some(fetches[0].id()));
     let reason = "cannot parse integer from empty string";
-    assert_eq!(outcome(&events, fetches[2].id()), failed(reason));
-    let url = &named(&views, "download").fields()[0];
-    assert_eq!(url.value, Value::from("data"));
+    assert_eq!(outcome(&records, fetches[2].id()), failed(reason));
+    let url = named(&views, "download").attributes();
+    assert_eq!(url.get("url"), Some(&string("data")));
 }
 
 /// Waits once, then finishes.
@@ -359,9 +395,9 @@ fn dropped_future() {
         assert!(polled.is_err());
         drop(explode);
     });
-    let events = capture.events();
-    let views = started(&events);
-    let outcome = |name| outcome(&events, named(&views, name).id());
+    let records = capture.records();
+    let views = started(&records);
+    let outcome = |name| outcome(&records, named(&views, name).id());
     assert_eq!(outcome("slow"), Some(Outcome::Cancelled));
     assert_eq!(outcome("explode"), Some(Outcome::Panicked));
 }
@@ -371,16 +407,12 @@ fn iterator() {
     let capture = Capture::new();
     with_subscriber(capture.clone(), || {
         for n in (0..4).track("loop") {
-            let _item = tracking::task!("item", n = n).entered();
+            let _item = tracking::task!("item", n).entered();
         }
     });
-    let views = started(&capture.events());
+    let views = started(&capture.records());
     let looped = named(&views, "loop");
-    let done = Progress {
-        done: 4,
-        total: Some(4),
-    };
-    assert_eq!(looped.progress(), done);
+    assert_eq!(progress(looped.progress()), (4, Some(4)));
     let items = views.iter().filter(|view| view.name() == "item");
     assert!(items.clone().all(|item| item.parent() == Some(looped.id())));
     assert_eq!(items.count(), 4);
@@ -401,9 +433,62 @@ fn iterator_counts_finished_items() {
         assert_eq!(even.task().progress().total, Some(5));
         assert_eq!(even.sum::<u32>(), 20);
     });
-    let views = started(&capture.events());
+    let views = started(&capture.records());
     let looped = named(&views, "loop");
     assert_eq!(looped.progress().done, 1);
     assert_eq!(named(&views, "even").progress().done, 5);
-    assert!(Task::current().is_none());
+    assert!(Task::current().is_disabled());
+}
+
+#[derive(Debug)]
+struct DebugOnly;
+
+struct Opaque;
+
+#[tracking::instrument]
+fn debug_error() -> Result<(), DebugOnly> {
+    Err(DebugOnly)
+}
+
+#[tracking::instrument]
+fn opaque_error() -> Result<(), Opaque> {
+    Err(Opaque)
+}
+
+#[tracking::instrument]
+fn generic_error<E>(error: E) -> Result<(), E> {
+    Err(error)
+}
+
+#[test]
+fn error_without_display() {
+    let capture = Capture::new();
+    with_subscriber(capture.clone(), || {
+        let _ = debug_error();
+        let _ = opaque_error();
+        let _ = generic_error(());
+    });
+    let records = capture.records();
+    let views = started(&records);
+    let outcomes: Vec<_> = views
+        .iter()
+        .map(|view| outcome(&records, view.id()))
+        .collect();
+    let expected = [
+        failed("DebugOnly"),
+        failed("instrument::Opaque"),
+        failed("()"),
+    ];
+    assert_eq!(outcomes, expected);
+}
+
+#[tracking::instrument(total = remaining)]
+fn countdown(remaining: i64) {}
+
+#[test]
+fn negative_total_is_unknown() {
+    let capture = Capture::new();
+    with_subscriber(capture.clone(), || countdown(-3));
+    let view = started(&capture.records()).pop().unwrap();
+    assert_eq!(view.progress().total, None);
 }
