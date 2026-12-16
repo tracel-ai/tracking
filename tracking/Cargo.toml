@@ -1,0 +1,23 @@
+[package]
+name = "tracking"
+description = "Report progress, metrics and files from a program as a tree of tasks."
+keywords = ["progress", "instrumentation", "benchmark", "metrics", "tasks"]
+categories = ["development-tools::profiling", "command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["macros"]
+# The #[instrument] attribute.
+macros = ["dep:tracking-macros"]
+
+[dependencies]
+pin-project-lite.workspace = true
+tracking-core.workspace = true
+tracking-macros = { workspace = true, optional = true }
+
+[lints]
+workspace = true

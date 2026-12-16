@@ -1,0 +1,19 @@
+[package]
+name = "tracking-term"
+description = "Shows a tracking task tree in the terminal."
+keywords = ["progress", "terminal", "tree", "tracking"]
+categories = ["command-line-interface", "development-tools::profiling"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tracking-core.workspace = true
+
+[dev-dependencies]
+tracking.workspace = true
+
+[lints]
+workspace = true

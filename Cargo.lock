@@ -15,6 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "pin-project-lite"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -87,33 +93,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "tally"
+name = "tracking"
 version = "0.1.0"
 dependencies = [
- "tally-core",
+ "pin-project-lite",
+ "tracking-core",
+ "tracking-macros",
 ]
 
 [[package]]
-name = "tally-core"
+name = "tracking-core"
 version = "0.1.0"
 
 [[package]]
-name = "tally-jsonl"
+name = "tracking-jsonl"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tally",
- "tally-core",
- "tally-term",
+ "tracking",
+ "tracking-core",
+ "tracking-term",
 ]
 
 [[package]]
-name = "tally-term"
+name = "tracking-macros"
 version = "0.1.0"
 dependencies = [
- "tally",
- "tally-core",
+ "proc-macro2",
+ "quote",
+ "syn",
+ "tracking",
+]
+
+[[package]]
+name = "tracking-term"
+version = "0.1.0"
+dependencies = [
+ "tracking",
+ "tracking-core",
 ]
 
 [[package]]

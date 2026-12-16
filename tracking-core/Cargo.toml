@@ -1,0 +1,13 @@
+[package]
+name = "tracking-core"
+description = "Core types for tracking: the subscriber trait, events and task handles."
+keywords = ["progress", "instrumentation", "tracking"]
+categories = ["development-tools::profiling"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
