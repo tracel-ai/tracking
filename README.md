@@ -221,7 +221,8 @@ events, like warnings, as `tracking` events.
 
 ## Status
 
-Before 0.1. The API may still change.
+Before 0.1. The API may still change. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
+repository tasks, CI and releases.
 
 ## License
 
