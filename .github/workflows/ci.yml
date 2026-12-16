@@ -68,12 +68,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: tracel-ai/github-actions/install-rust@v12
+      # Not install-rust: it also builds the xtask CLI, which needs a newer Rust.
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
         with:
-          rust-toolchain: "1.85"
-          cache-key: msrv-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The xtask crate is not published and needs a newer Rust.
+      # The xtask crate is not published and needs a newer Rust too.
       - run: cargo check --locked --workspace --exclude xtask --all-targets --all-features
 
   package:
