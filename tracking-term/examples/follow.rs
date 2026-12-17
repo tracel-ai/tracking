@@ -33,10 +33,10 @@ fn replay(path: &str) -> io::Result<()> {
     for (number, line) in lines.enumerate() {
         tree.push("report", &line?);
         if number % 4 == 0 {
-            tree.print(format!("output of line {number}").as_bytes());
+            tree.print_stdout(format!("output of line {number}").as_bytes());
         }
         if number % 4 == 3 {
-            tree.print(b"\n");
+            tree.print_stdout(b"\n");
         }
         thread::sleep(Duration::from_millis(60));
     }

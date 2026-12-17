@@ -16,6 +16,8 @@ pub enum Ended {
     Failed(String),
     Panicked,
     Cancelled,
+    /// The process that ran the task is gone, and the task never ended.
+    Unfinished,
     Unknown,
 }
 
@@ -36,6 +38,14 @@ impl From<&TaskEnd> for End {
 }
 
 impl End {
+    /// The end of a task that never ended, `took` after it started.
+    pub fn unfinished(took: Duration) -> End {
+        End {
+            outcome: Ended::Unfinished,
+            took,
+        }
+    }
+
     /// The end of a task that started at `started_at`. A line without a duration gets the
     /// time between the two lines.
     pub fn from_line(end: TaskEndLine, started_at: SystemTime) -> End {

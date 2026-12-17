@@ -135,6 +135,21 @@ impl Tree {
         node.children
     }
 
+    /// Ends a task that is still open, as one that never finished.
+    pub fn abandon(&mut self, task: NodeId) {
+        let Some(node) = self.nodes.get(&task).filter(|node| node.end.is_none()) else {
+            return;
+        };
+        let took = node.task.elapsed();
+        self.end(task, End::unfinished(took));
+    }
+
+    /// Returns the roots that, with everything under them, have ended.
+    pub fn done_roots(&self) -> Vec<NodeId> {
+        let roots = self.roots.iter().copied();
+        roots.filter(|&root| self.is_done(root)).collect()
+    }
+
     pub fn remote_mut(&mut self, task: NodeId) -> Option<&mut Remote> {
         match &mut self.nodes.get_mut(&task)?.task {
             Task::Remote(remote) => Some(remote),
@@ -270,6 +285,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::{NodeId, Tree};
+    use crate::end::Ended;
     use crate::reading::Reading;
     use crate::testing::{finished, node, remote};
     use tracking_core::Value;
@@ -470,6 +486,37 @@ mod tests {
         tree.event(Some(node(1)));
 
         assert_eq!(tree.get(node(1)).unwrap().events, 2);
+    }
+
+    #[test]
+    fn done_roots_are_the_roots_that_ended_with_everything_under_them() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, None), (4, Some(3))]);
+        tree.end(node(1), finished());
+        tree.end(node(2), finished());
+        tree.end(node(3), finished());
+
+        assert_eq!(tree.done_roots(), [node(1)]);
+    }
+
+    #[test]
+    fn abandon_ends_an_open_task_as_unfinished() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        tree.abandon(node(1));
+
+        let end = tree.get(node(1)).unwrap().end.as_ref();
+        assert_eq!(end.map(|end| &end.outcome), Some(&Ended::Unfinished));
+    }
+
+    #[test]
+    fn abandon_leaves_a_task_that_ended() {
+        let mut tree = tree_of(&[(1, None)]);
+        tree.end(node(1), finished());
+
+        tree.abandon(node(1));
+
+        let end = tree.get(node(1)).unwrap().end.as_ref();
+        assert_eq!(end.map(|end| &end.outcome), Some(&Ended::Succeeded));
     }
 
     #[test]

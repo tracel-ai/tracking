@@ -1,72 +1,58 @@
 //! Builders and doubles for the tests of this crate.
 
 use crate::end::End;
-use crate::local;
 use crate::render::{self, Mode};
 use crate::task::{Remote, Task};
 use crate::tree::{NodeId, Tree};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
-use tracking::subscriber::Capture;
-pub use tracking_jsonl::format::Line;
+use tracking_jsonl::format::Line;
 
 pub fn line(json: &str) -> Line {
     json.parse().unwrap()
 }
 
-pub fn process(origin: &str, parent: Option<&str>) -> Line {
+pub fn process(origin: &str, parent: Option<&str>) -> String {
     let parent = parent.map_or(String::new(), |parent| format!(r#","parent":"{parent}""#));
-    line(&format!(
-        r#"{{"type":"process","version":1,"origin":"{origin}","pid":1{parent},"time":0}}"#
-    ))
+    format!(r#"{{"type":"process","version":1,"origin":"{origin}","pid":1{parent},"time":0}}"#)
 }
 
-pub fn start(task: &str, parent: Option<&str>, name: &str) -> Line {
+pub fn start(task: &str, parent: Option<&str>, name: &str) -> String {
     let parent = parent.map_or(String::new(), |parent| format!(r#","parent":"{parent}""#));
-    line(&format!(
-        r#"{{"type":"task_start","task":"{task}"{parent},"name":"{name}","time":0}}"#
-    ))
+    format!(r#"{{"type":"task_start","task":"{task}"{parent},"name":"{name}","time":0}}"#)
 }
 
-pub fn update(task: &str, done: u64, total: u64) -> Line {
-    line(&format!(
-        r#"{{"type":"task_update","task":"{task}","done":{done},"total":{total},"time":0}}"#
-    ))
+pub fn update(task: &str, done: u64, total: u64) -> String {
+    format!(r#"{{"type":"task_update","task":"{task}","done":{done},"total":{total},"time":0}}"#)
 }
 
-pub fn end(task: &str) -> Line {
-    line(&format!(
+pub fn end(task: &str) -> String {
+    format!(
         r#"{{"type":"task_end","task":"{task}","outcome":"succeeded","duration":1.5,"time":1}}"#
-    ))
+    )
 }
 
 /// A metric of `task`, or one written outside every task by the process `a`.
-pub fn metric(task: Option<&str>, name: &str, value: f64) -> Line {
+pub fn metric(task: Option<&str>, name: &str, value: f64) -> String {
     let owner = match task {
         Some(task) => format!(r#""task":"{task}""#),
         None => r#""origin":"a""#.to_owned(),
     };
-    line(&format!(
-        r#"{{"type":"metric",{owner},"name":"{name}","value":{value},"time":0}}"#
-    ))
+    format!(r#"{{"type":"metric",{owner},"name":"{name}","value":{value},"time":0}}"#)
 }
 
 /// An output of `task`, or one written outside every task by the process `a`.
-pub fn output(task: Option<&str>, name: &str, value: &str) -> Line {
+pub fn output(task: Option<&str>, name: &str, value: &str) -> String {
     let owner = match task {
         Some(task) => format!(r#""task":"{task}""#),
         None => r#""origin":"a""#.to_owned(),
     };
-    line(&format!(
-        r#"{{"type":"output",{owner},"name":"{name}","value":"{value}","time":0}}"#
-    ))
+    format!(r#"{{"type":"output",{owner},"name":"{name}","value":"{value}","time":0}}"#)
 }
 
-pub fn event(task: &str) -> Line {
-    line(&format!(
-        r#"{{"type":"event","task":"{task}","name":"retry","time":0}}"#
-    ))
+pub fn event(task: &str) -> String {
+    format!(r#"{{"type":"event","task":"{task}","name":"retry","time":0}}"#)
 }
 
 pub fn node(number: u64) -> NodeId {
@@ -75,15 +61,39 @@ pub fn node(number: u64) -> NodeId {
 
 /// A task read from a report, named `name`.
 pub fn remote(name: &str) -> Task {
-    let Line::TaskStart(start) = start("x.0", None, name) else {
+    task_of(&start("x.0", None, name))
+}
+
+/// A task read from the report line `start`.
+pub fn task_of(start: &str) -> Task {
+    let Line::TaskStart(start) = line(start) else {
         unreachable!()
     };
     Task::Remote(Remote::from_line(start))
 }
 
+/// Applies the report line `update` to the task `task` of the tree.
+pub fn update_task(tree: &mut Tree, task: u64, update: &str) {
+    let Line::TaskUpdate(update) = line(update) else {
+        unreachable!()
+    };
+    if let Some(remote) = tree.remote_mut(node(task)) {
+        remote.update(update);
+    }
+}
+
+/// A tree of tasks, each given as its number, its parent's number and its name.
+pub fn tree_of(tasks: &[(u64, Option<u64>, &str)]) -> Tree {
+    let mut tree = Tree::default();
+    for &(id, parent, name) in tasks {
+        tree.start(node(id), parent.map(node), remote(name));
+    }
+    tree
+}
+
 /// An end that succeeded after a second and a half.
 pub fn finished() -> End {
-    let Line::TaskEnd(end) = end("x.0") else {
+    let Line::TaskEnd(end) = line(&end("x.0")) else {
         unreachable!()
     };
     End::from_line(end, UNIX_EPOCH)
@@ -95,15 +105,6 @@ pub fn lines(tree: &Tree, root: NodeId, mode: Mode) -> Vec<String> {
         .iter()
         .map(|line| untimed(line))
         .collect()
-}
-
-/// The lines of the tree under the task `root` of the records the capture holds.
-pub fn frame_of(capture: &Capture, root: tracking::TaskId, mode: Mode) -> Vec<String> {
-    let mut tree = Tree::default();
-    for record in capture.records() {
-        local::apply(&mut tree, &record);
-    }
-    lines(&tree, NodeId::from(root), mode)
 }
 
 /// The text of `bytes` without escape sequences and carriage returns.

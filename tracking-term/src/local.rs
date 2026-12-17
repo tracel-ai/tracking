@@ -1,6 +1,6 @@
 use crate::end::End;
+use crate::loose;
 use crate::reading::Reading;
-use crate::render;
 use crate::task::Task;
 use crate::tree::{NodeId, Notice, Tree};
 use tracking_core::record::Record;
@@ -19,14 +19,11 @@ pub fn apply(tree: &mut Tree, record: &Record) -> Option<Notice> {
         }
         Record::Metric(metric) => {
             let task = metric.task().map(NodeId::from);
-            let loose = tree.metric(task, Reading::from(metric)).err();
-            loose.map(|reading| Notice::Loose(render::loose_metric(&reading)))
+            loose::metric(tree, task, Reading::from(metric))
         }
         Record::Output(output) => {
             let task = output.task().map(NodeId::from);
-            let attached = tree.output(task, output.name(), output.value());
-            let line = || render::loose_output(output.name(), output.value());
-            (!attached).then(|| Notice::Loose(line()))
+            loose::output(tree, task, output.name(), output.value())
         }
         Record::Event(event) => {
             tree.event(event.task().map(NodeId::from));

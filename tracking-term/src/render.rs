@@ -172,6 +172,7 @@ fn status(node: &Node) -> String {
         Ended::Failed(reason) => format!("✗ {took} ({reason})"),
         Ended::Panicked => format!("✗ {took} (panicked)"),
         Ended::Cancelled => format!("⊘ {took} (cancelled)"),
+        Ended::Unfinished => format!("… {took} (unfinished)"),
         Ended::Unknown => format!("? {took}"),
     }
 }
@@ -267,52 +268,66 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::{Mode, number};
     use crate::end::{End, Ended};
-    use crate::testing::{self, frame_of, lines, node, remote};
+    use crate::reading::Reading;
+    use crate::testing::{finished, lines, node, remote, task_of, tree_of, update, update_task};
     use crate::tree::Tree;
     use std::time::Duration;
-    use tracking::subscriber::Capture;
+    use tracking_core::Value;
+    use tracking_core::record::Better;
+
+    fn reading(name: &str, value: f64, better: Option<Better>) -> Reading {
+        Reading {
+            name: name.to_owned(),
+            value,
+            unit: None,
+            better,
+        }
+    }
+
+    fn end_all(tree: &mut Tree, tasks: impl IntoIterator<Item = u64>) {
+        for task in tasks {
+            tree.end(node(task), finished());
+        }
+    }
 
     #[test]
     fn the_live_tree_hides_older_finished_children() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let upload = tracking::task("upload").total(10).entered();
-            upload.inc(4);
-            for index in 0..4u64 {
-                tracking::task!("shard", index).start();
-            }
-            let _open = tracking::task!("shard", index = 4u64).entered();
-            frame_of(&capture, upload.id().unwrap(), Mode::Live)
-        });
+        let mut tree = tree_of(&[
+            (1, None, "upload"),
+            (2, Some(1), "shard-0"),
+            (3, Some(1), "shard-1"),
+            (4, Some(1), "shard-2"),
+            (5, Some(1), "shard-3"),
+            (6, Some(1), "shard-4"),
+        ]);
+        update_task(&mut tree, 1, &update("x.1", 4, 10));
+        end_all(&mut tree, 2..=5);
 
         assert_eq!(
-            lines,
+            lines(&tree, node(1), Mode::Live),
             [
                 "upload  … T  ████████░░░░░░░░░░░░ 4/10",
                 "├─ ✓ 2 done",
-                "├─ shard index=2  ✓ T",
-                "├─ shard index=3  ✓ T",
-                "└─ shard index=4  … T",
+                "├─ shard-2  ✓ T",
+                "├─ shard-3  ✓ T",
+                "└─ shard-4  … T",
             ]
         );
     }
 
     #[test]
     fn an_ended_child_with_a_running_task_stays_shown() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let root = tracking::task("root").start();
-            let first = tracking::task("first").child_of(&root).start();
-            let _running = tracking::task("running").child_of(&first).start();
-            drop(first);
-            for name in ["second", "third"] {
-                tracking::task(name).child_of(&root).start();
-            }
-            frame_of(&capture, root.id().unwrap(), Mode::Live)
-        });
+        let mut tree = tree_of(&[
+            (1, None, "root"),
+            (2, Some(1), "first"),
+            (3, Some(2), "running"),
+            (4, Some(1), "second"),
+            (5, Some(1), "third"),
+        ]);
+        end_all(&mut tree, [2, 4, 5]);
 
         assert_eq!(
-            lines,
+            lines(&tree, node(1), Mode::Live),
             [
                 "root  … T",
                 "├─ first  ✓ T",
@@ -325,93 +340,97 @@ mod tests {
 
     #[test]
     fn a_final_tree_counts_the_children_it_leaves_out() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let job = tracking::task("job").start();
-            for index in 0..20u64 {
-                tracking::task!("shard", parent = job, index).start();
-            }
-            frame_of(&capture, job.id().unwrap(), Mode::Final)
-        });
+        let mut tree = tree_of(&[(1, None, "job")]);
+        for index in 0..20 {
+            tree.start(
+                node(2 + index),
+                Some(node(1)),
+                remote(&format!("shard-{index}")),
+            );
+        }
+        end_all(&mut tree, 2..22);
 
         assert_eq!(
-            lines,
+            lines(&tree, node(1), Mode::Final),
             [
                 "job  … T",
-                "├─ shard index=0  ✓ T",
-                "├─ shard index=1  ✓ T",
-                "├─ shard index=2  ✓ T",
+                "├─ shard-0  ✓ T",
+                "├─ shard-1  ✓ T",
+                "├─ shard-2  ✓ T",
                 "├─ … 14 more",
-                "├─ shard index=17  ✓ T",
-                "├─ shard index=18  ✓ T",
-                "└─ shard index=19  ✓ T",
+                "├─ shard-17  ✓ T",
+                "├─ shard-18  ✓ T",
+                "└─ shard-19  ✓ T",
             ]
         );
     }
 
     #[test]
     fn a_metric_shows_its_last_value() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let download = tracking::task("download").entered();
-            for chunk in 1..=3 {
-                tracking::metric("speed")
-                    .unit("MB/s")
-                    .record(chunk as f64 * 10.0);
-            }
-            tracking::metric("retries").lower_is_better().record(1.0);
-            frame_of(&capture, download.id().unwrap(), Mode::Live)
-        });
+        let mut tree = tree_of(&[(1, None, "download")]);
+        for value in [10.0, 20.0, 30.0] {
+            let _ = tree.metric(Some(node(1)), reading("speed", value, None));
+        }
+        let _ = tree.metric(Some(node(1)), reading("retries", 1.0, Some(Better::Lower)));
 
-        assert_eq!(lines, ["download  … T  speed=30 MB/s  retries=1 ↓"]);
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["download  … T  speed=30  retries=1 ↓"]
+        );
     }
 
     #[test]
     fn text_stays_on_one_line() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let task = tracking::task("run").attr("cmd", "a\tb").entered();
-            task.set_message("first\r\nsecond");
-            tracking::output("log", "one\ntwo").record();
-            frame_of(&capture, task.id().unwrap(), Mode::Live)
-        });
+        let start = r#"{"type":"task_start","task":"x.1","name":"run","attributes":{"cmd":"a\tb"},"time":0}"#;
+        let message =
+            r#"{"type":"task_update","task":"x.1","done":0,"message":"first\r\nsecond","time":0}"#;
+        let mut tree = Tree::default();
+        tree.start(node(1), None, task_of(start));
+        update_task(&mut tree, 1, message);
+        tree.output(Some(node(1)), "log", &Value::String("one\ntwo".to_owned()));
 
-        assert_eq!(lines, ["run cmd=a b  … T  · first⏎second  → log=one⏎two"]);
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["run cmd=a b  … T  · first⏎second  → log=one⏎two"]
+        );
     }
 
     #[test]
     fn outputs_are_shown_by_name() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let build = tracking::task("build").entered();
-            tracking::output("binary", "target/release/app").record();
-            for index in 0..3u64 {
-                tracking::output("shard", index).record();
-            }
-            tracking::output("manifest", tracking::attrs! { version: "1.4" }).record();
-            frame_of(&capture, build.id().unwrap(), Mode::Live)
-        });
+        let mut tree = tree_of(&[(1, None, "build")]);
+        let binary = Value::String("target/release/app".to_owned());
+        tree.output(Some(node(1)), "binary", &binary);
+        for index in 0..3 {
+            tree.output(Some(node(1)), "shard", &Value::U64(index));
+        }
+        let manifest = Value::Map(tracking::attrs! { version: "1.4" });
+        tree.output(Some(node(1)), "manifest", &manifest);
 
         assert_eq!(
-            lines,
+            lines(&tree, node(1), Mode::Live),
             ["build  … T  → binary=target/release/app  → shard ×3  → manifest={…}"]
         );
     }
 
     #[test]
     fn a_task_read_from_a_report_shows_its_progress() {
-        let mut tree = Tree::default();
-        tree.start(node(1), None, remote("load"));
-        if let Some(task) = tree.remote_mut(node(1)) {
-            let testing::Line::TaskUpdate(update) = testing::update("x.0", 3, 12) else {
-                unreachable!()
-            };
-            task.update(update);
-        }
+        let mut tree = tree_of(&[(1, None, "load")]);
+        update_task(&mut tree, 1, &update("x.0", 3, 12));
 
         assert_eq!(
             lines(&tree, node(1), Mode::Live),
             ["load  … T  █████░░░░░░░░░░░░░░░ 3/12"]
+        );
+    }
+
+    #[test]
+    fn a_task_that_never_finished_shows_so() {
+        let mut tree = tree_of(&[(1, None, "load")]);
+        tree.abandon(node(1));
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Final),
+            ["load  … T (unfinished)"]
         );
     }
 

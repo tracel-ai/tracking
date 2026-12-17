@@ -1,4 +1,4 @@
-//! A [tracking](https://github.com/jwric/tracking) subscriber that shows the task tree in the
+//! A [tracking](https://github.com/tracel-ai/tracking) subscriber that shows the task tree in the
 //! terminal, and a view that shows the tasks of other processes from their reports.
 //!
 //! ```no_run
@@ -52,7 +52,7 @@
 //!     tree.push("report", line);
 //! }
 //! for chunk in &job_output {
-//!     tree.print(chunk);
+//!     tree.print_stdout(chunk);
 //! }
 //! ```
 
@@ -60,6 +60,7 @@ mod clock;
 mod end;
 mod live;
 mod local;
+mod loose;
 mod reading;
 mod render;
 mod screen;

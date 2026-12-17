@@ -1,28 +1,36 @@
+use crate::screen::Stream;
 use crate::surface::{Surface, lock};
 use std::fmt;
 use std::io::{self, IsTerminal};
 use std::sync::Arc;
-use tracking_jsonl::format::Line;
 
 /// A task tree drawn from the lines of reports, below text the program prints.
 ///
 /// A host that runs a job and reads the job's report as it grows hands each line of the
-/// report to [`push`](LiveTree::push), and each chunk of the job's output to
-/// [`print`](LiveTree::print). When stderr is a terminal, the open tasks of every process
+/// report to [`push`](LiveTree::push), and what the job writes to stdout and stderr to
+/// [`print_stdout`](LiveTree::print_stdout) and [`print_stderr`](LiveTree::print_stderr).
+/// Everything is written to stderr. When stderr is a terminal, the open tasks of every process
 /// that wrote to the report are drawn below the printed text, in the same shape as
-/// [`TerminalSubscriber`](crate::TerminalSubscriber) draws them, and a tree is printed in
-/// place once its top-level task and everything under it has ended. When stderr is not a
-/// terminal, nothing of the tree is written and printed text is passed through as it comes.
+/// [`TerminalSubscriber`](crate::TerminalSubscriber) draws them, and the tree of a top-level
+/// task is printed in place once it and everything under it has ended. When stderr is not a
+/// terminal, no frame is drawn, and only those trees, failures, and metrics and outputs
+/// outside every task are printed, as `TerminalSubscriber` prints them.
 ///
 /// Tasks nest by the `parent` ids their lines carry, across processes and across sources. A
-/// task whose parent hasn't started yet is a top-level task until it does.
+/// task whose parent hasn't started yet is a top-level task until it does. The lines of a
+/// source must arrive in the order they were written to its report.
 ///
 /// Anything else that writes to stderr while a frame is drawn lands inside it, so text goes
-/// through [`print`](LiveTree::print). Text that ends before its newline is held until the
-/// newline arrives, so the frame is never drawn after half a line. When the last clone is
-/// dropped the frame is erased and the held text is written.
+/// through the print methods. Text that ends before its newline waits until the newline
+/// arrives, or until it is 64 KiB long, so the frame is never drawn after half a line. Each
+/// stream waits on its own, so a line of one never lands in the middle of a line of the
+/// other.
 ///
-/// Clones share the same output.
+/// A process that dies leaves its tasks open: [`close`](LiveTree::close) prints them as
+/// unfinished. When the last clone is dropped, the tasks still open are printed the same way,
+/// the frame is erased, and text still waiting for its newline is written.
+///
+/// A `LiveTree` is `Send` and `Sync`, and its clones share the same output.
 ///
 /// # Examples
 ///
@@ -31,7 +39,7 @@ use tracking_jsonl::format::Line;
 ///
 /// let tree = LiveTree::stderr();
 /// tree.push("report", r#"{"type":"task_start","task":"a.1","name":"build","time":0}"#);
-/// tree.print(b"compiling...\n");
+/// tree.print_stdout(b"compiling...\n");
 /// tree.push("report", r#"{"type":"task_end","task":"a.1","outcome":"succeeded","time":1}"#);
 ///
 /// // The report was rewritten from its first line.
@@ -44,7 +52,6 @@ pub struct LiveTree {
 
 struct Inner {
     surface: Arc<Surface>,
-    live: bool,
 }
 
 impl Drop for Inner {
@@ -56,22 +63,29 @@ impl Drop for Inner {
 impl LiveTree {
     /// Returns a view that writes to stderr.
     ///
-    /// If stderr is a terminal, a background thread redraws the open tasks until the last
-    /// clone is dropped.
+    /// The open tasks are drawn only if stderr is a terminal.
     pub fn stderr() -> LiveTree {
-        let live = io::stderr().is_terminal();
-        let tree = LiveTree::new(Box::new(io::stderr()), live);
-        if live {
+        LiveTree::new(io::stderr(), io::stderr().is_terminal())
+    }
+
+    /// Returns a view that writes to `out`.
+    ///
+    /// The open tasks are drawn below the printed text only if `terminal` is `true`, which the
+    /// caller knows of `out`. Otherwise only the finished trees, the failures, and the metrics
+    /// and outputs outside every task are written, as lines. If the tasks are drawn, a
+    /// background thread redraws them until the last clone is dropped.
+    pub fn new(out: impl io::Write + Send + 'static, terminal: bool) -> LiveTree {
+        let tree = LiveTree::with_surface(Box::new(out), terminal);
+        if terminal {
             Surface::spawn_redraw(&tree.inner.surface);
         }
         tree
     }
 
-    fn new(out: Box<dyn io::Write + Send>, live: bool) -> LiveTree {
+    fn with_surface(out: Box<dyn io::Write + Send>, live: bool) -> LiveTree {
         LiveTree {
             inner: Arc::new(Inner {
                 surface: Surface::new(out, live),
-                live,
             }),
         }
     }
@@ -84,41 +98,46 @@ impl LiveTree {
     ///
     /// [`Report::push`]: tracking_jsonl::Report::push
     pub fn push(&self, source: &str, line: &str) {
-        if !self.inner.live {
-            return;
-        }
-        if let Ok(line) = line.parse() {
-            self.push_line(source, line);
-        }
-    }
-
-    /// Adds a line of a report that was read already. See [`LiveTree::push`].
-    pub fn push_line(&self, source: &str, line: Line) {
-        if !self.inner.live {
-            return;
-        }
         let print_now = lock(&self.inner.surface.screen).push(source, line);
-        if print_now {
-            self.inner.surface.write();
-        }
+        self.write_if(print_now);
     }
 
     /// Forgets the tasks of `source`, for a report that starts over from its first line.
     ///
     /// Tasks of other sources that were under them become top-level tasks until the tasks
-    /// start again.
+    /// start again. A task that was waiting only for them to end is printed.
     pub fn restart(&self, source: &str) {
-        lock(&self.inner.surface.screen).restart(source);
+        let print_now = lock(&self.inner.surface.screen).restart(source);
+        self.write_if(print_now);
     }
 
-    /// Prints text above the tree.
+    /// Ends the tasks of `source` that are still open, for a report whose process died, and
+    /// prints them as unfinished.
+    pub fn close(&self, source: &str) {
+        let print_now = lock(&self.inner.surface.screen).close(source);
+        self.write_if(print_now);
+    }
+
+    /// Prints what a program wrote to its stdout above the tree.
     ///
-    /// The bytes may be anything a program writes to stdout or stderr, and may end in the
-    /// middle of a line. They are printed once their line is complete, in the order they were
-    /// given, with the stdout and stderr of a program sharing one stream. A line of more than
-    /// 64 KiB is printed without waiting for its newline.
-    pub fn print(&self, bytes: &[u8]) {
-        let print_now = lock(&self.inner.surface.screen).print(bytes);
+    /// The bytes may be anything, and may end in the middle of a line. They are printed once
+    /// their line is complete, in the order the lines were completed.
+    pub fn print_stdout(&self, bytes: &[u8]) {
+        self.print(Stream::Stdout, bytes);
+    }
+
+    /// Prints what a program wrote to its stderr above the tree. See
+    /// [`print_stdout`](LiveTree::print_stdout).
+    pub fn print_stderr(&self, bytes: &[u8]) {
+        self.print(Stream::Stderr, bytes);
+    }
+
+    fn print(&self, stream: Stream, bytes: &[u8]) {
+        let print_now = lock(&self.inner.surface.screen).print(stream, bytes);
+        self.write_if(print_now);
+    }
+
+    fn write_if(&self, print_now: bool) {
         if print_now {
             self.inner.surface.write();
         }
@@ -134,101 +153,138 @@ impl fmt::Debug for LiveTree {
 #[cfg(test)]
 mod tests {
     use super::LiveTree;
-    use crate::testing::{self, Captured, untimed};
+    use crate::testing::{self, Captured};
 
     fn view(live: bool) -> (LiveTree, Captured) {
         let out = Captured::default();
-        (LiveTree::new(Box::new(out.clone()), live), out)
+        (LiveTree::with_surface(Box::new(out.clone()), live), out)
     }
 
-    fn draw(tree: &LiveTree) {
+    fn send_and_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn a_live_tree_can_be_shared_between_threads() {
+        send_and_sync::<LiveTree>();
+    }
+
+    #[test]
+    fn a_pushed_line_reaches_the_screen() {
+        let (tree, out) = view(true);
+        tree.push("job", &testing::start("a.1", None, "build"));
+
         tree.inner.surface.write();
+
+        assert_ne!(out.take(), b"");
     }
 
     #[test]
-    fn a_pushed_line_is_drawn_as_a_task() {
-        let (tree, out) = view(true);
-        tree.push_line("job", testing::start("a.1", None, "release"));
-
-        draw(&tree);
-
-        assert_eq!(untimed(&out.take_plain()), "release  … T");
-    }
-
-    #[test]
-    fn a_pushed_text_line_is_read() {
+    fn a_pushed_line_with_nothing_to_print_writes_nothing_at_once() {
         let (tree, out) = view(true);
 
-        tree.push(
-            "job",
-            r#"{"type":"task_start","task":"a.1","name":"release","time":0}"#,
-        );
+        tree.push("job", &testing::start("a.1", None, "build"));
 
-        draw(&tree);
-        assert_eq!(untimed(&out.take_plain()), "release  … T");
+        assert_eq!(out.take(), b"");
     }
 
     #[test]
-    fn a_text_line_that_cannot_be_read_is_ignored() {
+    fn a_pushed_line_that_ends_a_root_is_written_at_once() {
+        let (tree, out) = view(true);
+        tree.push("job", &testing::start("a.1", None, "build"));
+
+        tree.push("job", &testing::end("a.1"));
+
+        assert_ne!(out.take(), b"");
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_is_ignored() {
         let (tree, out) = view(true);
 
         tree.push("job", "not json");
 
-        draw(&tree);
+        tree.inner.surface.write();
         assert_eq!(out.take(), b"");
     }
 
     #[test]
-    fn nothing_of_the_tree_is_written_without_a_terminal() {
-        let (tree, out) = view(false);
-        tree.push_line("job", testing::start("a.1", None, "release"));
-        tree.push_line("job", testing::end("a.1"));
-
-        draw(&tree);
-
-        assert_eq!(out.take(), b"");
-    }
-
-    #[test]
-    fn printed_text_goes_above_the_frame() {
+    fn restart_reaches_the_screen() {
         let (tree, out) = view(true);
-        tree.push_line("job", testing::start("a.1", None, "release"));
+        tree.push("host", &testing::start("a.1", None, "host"));
+        tree.push("child", &testing::start("b.1", Some("a.1"), "child"));
+        tree.push("host", &testing::end("a.1"));
 
-        tree.print(b"first\nsecond\n");
+        tree.restart("child");
 
-        assert_eq!(untimed(&out.take_plain()), "first\nsecond\nrelease  … T");
+        assert_ne!(out.take(), b"");
     }
 
     #[test]
-    fn printed_text_passes_through_without_a_terminal() {
-        let (tree, out) = view(false);
-
-        tree.print(b"one\ntwo");
-
-        assert_eq!(out.take(), b"one\ntwo");
-    }
-
-    #[test]
-    fn restart_removes_the_tasks_of_a_source() {
+    fn close_reaches_the_screen() {
         let (tree, out) = view(true);
-        tree.push_line("job", testing::start("a.1", None, "release"));
+        tree.push("job", &testing::start("a.1", None, "build"));
 
-        tree.restart("job");
+        tree.close("job");
 
-        draw(&tree);
+        assert_ne!(out.take(), b"");
+    }
+
+    #[test]
+    fn stdout_is_printed() {
+        let (tree, out) = view(true);
+
+        tree.print_stdout(b"one\n");
+
+        assert_eq!(out.take(), b"one\n");
+    }
+
+    #[test]
+    fn stderr_is_printed() {
+        let (tree, out) = view(true);
+
+        tree.print_stderr(b"two\n");
+
+        assert_eq!(out.take(), b"two\n");
+    }
+
+    #[test]
+    fn a_line_without_its_newline_is_not_printed_yet() {
+        let (tree, out) = view(true);
+
+        tree.print_stdout(b"one");
+
         assert_eq!(out.take(), b"");
+    }
+
+    #[test]
+    fn a_line_of_one_stream_does_not_wait_for_the_other() {
+        let (tree, out) = view(true);
+        tree.print_stdout(b"one");
+
+        tree.print_stderr(b"two\n");
+
+        assert_eq!(out.take(), b"two\n");
     }
 
     #[test]
     fn held_text_is_written_when_the_last_clone_is_dropped() {
         let (tree, out) = view(true);
         let other = tree.clone();
-        tree.print(b"prompt: ");
+        tree.print_stdout(b"prompt: ");
         drop(tree);
         assert_eq!(out.take(), b"");
 
         drop(other);
 
         assert_eq!(out.take(), b"prompt: ");
+    }
+
+    #[test]
+    fn open_tasks_are_written_when_the_last_clone_is_dropped() {
+        let (tree, out) = view(true);
+        tree.push("job", &testing::start("a.1", None, "build"));
+
+        drop(tree);
+
+        assert_ne!(out.take(), b"");
     }
 }

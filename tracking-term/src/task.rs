@@ -108,18 +108,18 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::Remote;
-    use crate::testing::{start, update};
+    use crate::testing::{line, start, update};
     use tracking_jsonl::format::Line;
 
     fn remote() -> Remote {
-        let Line::TaskStart(start) = start("a.1", None, "load") else {
+        let Line::TaskStart(start) = line(&start("a.1", None, "load")) else {
             unreachable!()
         };
         Remote::from_line(start)
     }
 
-    fn updated(remote: &mut Remote, line: Line) {
-        let Line::TaskUpdate(update) = line else {
+    fn updated(remote: &mut Remote, text: &str) {
+        let Line::TaskUpdate(update) = line(text) else {
             unreachable!()
         };
         remote.update(update);
@@ -134,7 +134,7 @@ mod tests {
     fn an_update_with_steps_sets_the_progress() {
         let mut remote = remote();
 
-        updated(&mut remote, update("a.1", 3, 12));
+        updated(&mut remote, &update("a.1", 3, 12));
 
         assert_eq!(progress(&remote), (3, Some(12)));
     }
@@ -142,10 +142,10 @@ mod tests {
     #[test]
     fn an_update_without_steps_keeps_the_progress() {
         let mut remote = remote();
-        updated(&mut remote, update("a.1", 3, 12));
+        updated(&mut remote, &update("a.1", 3, 12));
         let attributes = r#"{"type":"task_update","task":"a.1","attributes":{"k":1},"time":0}"#;
 
-        updated(&mut remote, crate::testing::line(attributes));
+        updated(&mut remote, attributes);
 
         assert_eq!(progress(&remote), (3, Some(12)));
     }
@@ -155,7 +155,7 @@ mod tests {
         let mut remote = remote();
         let attributes = r#"{"type":"task_update","task":"a.1","attributes":{"k":1},"time":0}"#;
 
-        updated(&mut remote, crate::testing::line(attributes));
+        updated(&mut remote, attributes);
 
         let names: Vec<String> = remote
             .attributes
@@ -170,9 +170,9 @@ mod tests {
         let mut remote = remote();
         let with_message =
             r#"{"type":"task_update","task":"a.1","done":1,"message":"reading","time":0}"#;
-        updated(&mut remote, crate::testing::line(with_message));
+        updated(&mut remote, with_message);
 
-        updated(&mut remote, update("a.1", 2, 12));
+        updated(&mut remote, &update("a.1", 2, 12));
 
         assert_eq!(remote.message, None);
     }
