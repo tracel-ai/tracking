@@ -20,12 +20,8 @@ pub mod subscriber;
 pub mod value;
 
 #[doc(hidden)]
-pub mod __private {
-    pub use crate::builder::{child_task, reserve_attrs};
-    pub use crate::task::{
-        event_current, inc_current, metric_current, output_current, set_message_current,
-    };
-}
+#[path = "private.rs"]
+pub mod __private;
 
 pub use builder::{EventBuilder, MetricBuilder, OutputBuilder, TaskBuilder};
 pub use subscriber::{

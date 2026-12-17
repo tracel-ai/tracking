@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tracking_core::{Task, TaskBuilder};
 
-pub use tracking_core::__private::{child_task, reserve_attrs};
+pub use tracking_core::__private::{attributes_with_capacity, child_task, reserve_attrs};
 
 /// Calls `f`. Passing a closure here makes it `FnOnce`, so it can return references to
 /// what it captured.

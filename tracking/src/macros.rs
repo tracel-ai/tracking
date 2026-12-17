@@ -84,7 +84,7 @@ macro_rules! attrs {
     (@count $head:tt $(, $tail:tt)*) => { 1usize + $crate::attrs!(@count $($tail),*) };
     ($($key:tt : $value:expr),* $(,)?) => {{
         #[allow(unused_mut)]
-        let mut attributes = $crate::Attributes::with_capacity($crate::attrs!(@count $($key),*));
+        let mut attributes = $crate::__private::attributes_with_capacity($crate::attrs!(@count $($key),*));
         $( attributes.insert($crate::attrs!(@key $key), &$value); )*
         attributes
     }};

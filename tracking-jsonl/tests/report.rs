@@ -69,7 +69,7 @@ fn round_trip() {
     );
     assert_eq!(
         (build.outputs[0].name.as_str(), &build.outputs[0].value),
-        ("binary", &Value::string("target/app"))
+        ("binary", &Value::String("target/app".into()))
     );
     assert_eq!(build.duration(), Some(2.5));
     let end = build.end.as_ref().unwrap();

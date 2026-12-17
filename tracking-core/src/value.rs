@@ -149,6 +149,13 @@ impl From<Arc<str>> for Str {
     }
 }
 
+impl From<Str> for String {
+    #[inline]
+    fn from(text: Str) -> String {
+        text.as_str().to_owned()
+    }
+}
+
 impl PartialEq for Str {
     #[inline]
     fn eq(&self, other: &Str) -> bool {
@@ -251,14 +258,6 @@ pub enum Value {
     Map(Attributes),
 }
 
-impl Value {
-    /// Creates a [`Value::String`] from `text`.
-    #[inline]
-    pub fn string(text: impl Into<Str>) -> Value {
-        Value::String(text.into())
-    }
-}
-
 impl PartialEq for Value {
     fn eq(&self, other: &Value) -> bool {
         match (self, other) {
@@ -322,9 +321,8 @@ impl Attributes {
         }
     }
 
-    /// Returns an empty set of attributes with space for at least `capacity` entries.
     #[inline]
-    pub fn with_capacity(capacity: usize) -> Attributes {
+    pub(crate) fn with_capacity(capacity: usize) -> Attributes {
         Attributes {
             entries: Vec::with_capacity(capacity),
         }
@@ -343,9 +341,8 @@ impl Attributes {
         Attributes { entries }
     }
 
-    /// Reserves capacity for at least `additional` more attributes.
     #[inline]
-    pub fn reserve(&mut self, additional: usize) {
+    pub(crate) fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);
     }
 
@@ -582,9 +579,11 @@ where
 
 /// Converts any type that implements `Serialize`, like a config struct, into a value.
 ///
-/// Struct fields become a map, with their names sorted. A value that fails to serialize,
-/// like a map whose keys aren't strings, becomes [`Value::Null`], and so does a NaN or
-/// infinite float.
+/// Struct fields become a map, with their names sorted. An integer that isn't negative
+/// becomes a [`Value::U64`]. Map keys that are numbers or booleans become strings, like
+/// `"1"` or `"true"`. A value that fails to serialize, like a map whose keys are lists or an
+/// integer that doesn't fit 64 bits, becomes [`Value::Null`], and so does a NaN or infinite
+/// float.
 ///
 /// ```
 /// #[derive(serde::Serialize)]
@@ -607,6 +606,7 @@ mod serde_impls {
     use super::{Attributes, Str, Value};
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde::ser::{Serialize, SerializeMap, Serializer};
+    use std::borrow::Cow;
     use std::fmt;
 
     impl Serialize for Str {
@@ -765,8 +765,8 @@ mod serde_impls {
         value.serialize(ValueSerializer).unwrap_or(Value::Null)
     }
 
-    /// Directly serializes any `Serialize` type into a `Value`, matching `serde_json::to_value`
-    /// semantics (sorted keys, non-finite floats as `Value::Null`) without an intermediate tree.
+    /// Serializes into a `Value` the way `serde_json::to_value` builds its tree, without
+    /// building it.
     struct ValueSerializer;
 
     impl Serializer for ValueSerializer {
@@ -785,19 +785,26 @@ mod serde_impls {
         }
 
         fn serialize_i8(self, v: i8) -> Result<Value, SerError> {
-            Ok(Value::I64(i64::from(v)))
+            Ok(integer(i64::from(v)))
         }
 
         fn serialize_i16(self, v: i16) -> Result<Value, SerError> {
-            Ok(Value::I64(i64::from(v)))
+            Ok(integer(i64::from(v)))
         }
 
         fn serialize_i32(self, v: i32) -> Result<Value, SerError> {
-            Ok(Value::I64(i64::from(v)))
+            Ok(integer(i64::from(v)))
         }
 
         fn serialize_i64(self, v: i64) -> Result<Value, SerError> {
-            Ok(Value::I64(v))
+            Ok(integer(v))
+        }
+
+        fn serialize_i128(self, v: i128) -> Result<Value, SerError> {
+            match u64::try_from(v) {
+                Ok(v) => Ok(Value::U64(v)),
+                Err(_) => i64::try_from(v).map(Value::I64).map_err(|_| SerError),
+            }
         }
 
         fn serialize_u8(self, v: u8) -> Result<Value, SerError> {
@@ -814,6 +821,10 @@ mod serde_impls {
 
         fn serialize_u64(self, v: u64) -> Result<Value, SerError> {
             Ok(Value::U64(v))
+        }
+
+        fn serialize_u128(self, v: u128) -> Result<Value, SerError> {
+            u64::try_from(v).map(Value::U64).map_err(|_| SerError)
         }
 
         fn serialize_f32(self, v: f32) -> Result<Value, SerError> {
@@ -884,7 +895,7 @@ mod serde_impls {
             value: &T,
         ) -> Result<Value, SerError> {
             Ok(Value::Map(Attributes::from_one(
-                std::borrow::Cow::Borrowed(variant),
+                Cow::Borrowed(variant),
                 value.serialize(self)?,
             )))
         }
@@ -951,21 +962,16 @@ mod serde_impls {
         }
     }
 
-    fn finish_sorted(mut entries: Vec<(std::borrow::Cow<'static, str>, Value)>) -> Attributes {
-        // Stable sort preserves last-write order for duplicate keys before in-place dedup.
+    /// An integer that isn't negative is a `U64`, as `serde_json` reads it.
+    fn integer(value: i64) -> Value {
+        u64::try_from(value).map_or(Value::I64(value), Value::U64)
+    }
+
+    /// Sorts the entries by name. Of entries with the same name, the last one is kept.
+    fn finish_sorted(mut entries: Vec<(Cow<'static, str>, Value)>) -> Attributes {
+        entries.reverse();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut write = 0usize;
-        for read in 0..entries.len() {
-            if write > 0 && entries[write - 1].0 == entries[read].0 {
-                entries.swap(write - 1, read);
-            } else {
-                if write != read {
-                    entries.swap(write, read);
-                }
-                write += 1;
-            }
-        }
-        entries.truncate(write);
+        entries.dedup_by(|later, earlier| later.0 == earlier.0);
         Attributes::from_vec(entries)
     }
 
@@ -1029,7 +1035,7 @@ mod serde_impls {
 
         fn end(self) -> Result<Value, SerError> {
             Ok(Value::Map(Attributes::from_one(
-                std::borrow::Cow::Borrowed(self.variant),
+                Cow::Borrowed(self.variant),
                 Value::List(self.values),
             )))
         }
@@ -1038,7 +1044,7 @@ mod serde_impls {
     struct KeySerializer;
 
     impl Serializer for KeySerializer {
-        type Ok = std::borrow::Cow<'static, str>;
+        type Ok = Cow<'static, str>;
         type Error = SerError;
         type SerializeSeq = serde::ser::Impossible<Self::Ok, SerError>;
         type SerializeTuple = serde::ser::Impossible<Self::Ok, SerError>;
@@ -1049,11 +1055,11 @@ mod serde_impls {
         type SerializeStructVariant = serde::ser::Impossible<Self::Ok, SerError>;
 
         fn serialize_str(self, v: &str) -> Result<Self::Ok, SerError> {
-            Ok(std::borrow::Cow::Owned(v.to_owned()))
+            Ok(Cow::Owned(v.to_owned()))
         }
 
         fn serialize_char(self, v: char) -> Result<Self::Ok, SerError> {
-            Ok(std::borrow::Cow::Owned(v.to_string()))
+            Ok(Cow::Owned(v.to_string()))
         }
 
         fn serialize_unit_variant(
@@ -1062,7 +1068,7 @@ mod serde_impls {
             _variant_index: u32,
             variant: &'static str,
         ) -> Result<Self::Ok, SerError> {
-            Ok(std::borrow::Cow::Borrowed(variant))
+            Ok(Cow::Borrowed(variant))
         }
 
         fn serialize_newtype_struct<T: ?Sized + Serialize>(
@@ -1073,38 +1079,50 @@ mod serde_impls {
             value.serialize(self)
         }
 
-        fn serialize_bool(self, _: bool) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_bool(self, v: bool) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_i8(self, _: i8) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_i8(self, v: i8) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_i16(self, _: i16) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_i16(self, v: i16) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_i32(self, _: i32) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_i32(self, v: i32) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_i64(self, _: i64) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_i64(self, v: i64) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_u8(self, _: u8) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_u8(self, v: u8) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_u16(self, _: u16) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_u16(self, v: u16) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_u32(self, _: u32) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_u32(self, v: u32) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_u64(self, _: u64) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_u64(self, v: u64) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_f32(self, _: f32) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_i128(self, v: i128) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
         }
-        fn serialize_f64(self, _: f64) -> Result<Self::Ok, SerError> {
-            Err(SerError)
+        fn serialize_u128(self, v: u128) -> Result<Self::Ok, SerError> {
+            Ok(Cow::Owned(v.to_string()))
+        }
+        fn serialize_f32(self, v: f32) -> Result<Self::Ok, SerError> {
+            match v.is_finite() {
+                true => Ok(Cow::Owned(format!("{v:?}"))),
+                false => Err(SerError),
+            }
+        }
+        fn serialize_f64(self, v: f64) -> Result<Self::Ok, SerError> {
+            match v.is_finite() {
+                true => Ok(Cow::Owned(format!("{v:?}"))),
+                false => Err(SerError),
+            }
         }
         fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, SerError> {
             Err(SerError)
@@ -1174,8 +1192,8 @@ mod serde_impls {
     }
 
     struct MapSerializer {
-        entries: Vec<(std::borrow::Cow<'static, str>, Value)>,
-        next_key: Option<std::borrow::Cow<'static, str>>,
+        entries: Vec<(Cow<'static, str>, Value)>,
+        next_key: Option<Cow<'static, str>>,
     }
 
     impl serde::ser::SerializeMap for MapSerializer {
@@ -1199,7 +1217,7 @@ mod serde_impls {
     }
 
     struct StructSerializer {
-        entries: Vec<(std::borrow::Cow<'static, str>, Value)>,
+        entries: Vec<(Cow<'static, str>, Value)>,
     }
 
     impl serde::ser::SerializeStruct for StructSerializer {
@@ -1211,10 +1229,8 @@ mod serde_impls {
             key: &'static str,
             value: &T,
         ) -> Result<(), SerError> {
-            self.entries.push((
-                std::borrow::Cow::Borrowed(key),
-                value.serialize(ValueSerializer)?,
-            ));
+            self.entries
+                .push((Cow::Borrowed(key), value.serialize(ValueSerializer)?));
             Ok(())
         }
 
@@ -1225,7 +1241,7 @@ mod serde_impls {
 
     struct StructVariantSerializer {
         variant: &'static str,
-        entries: Vec<(std::borrow::Cow<'static, str>, Value)>,
+        entries: Vec<(Cow<'static, str>, Value)>,
     }
 
     impl serde::ser::SerializeStructVariant for StructVariantSerializer {
@@ -1237,16 +1253,14 @@ mod serde_impls {
             key: &'static str,
             value: &T,
         ) -> Result<(), SerError> {
-            self.entries.push((
-                std::borrow::Cow::Borrowed(key),
-                value.serialize(ValueSerializer)?,
-            ));
+            self.entries
+                .push((Cow::Borrowed(key), value.serialize(ValueSerializer)?));
             Ok(())
         }
 
         fn end(self) -> Result<Value, SerError> {
             Ok(Value::Map(Attributes::from_one(
-                std::borrow::Cow::Borrowed(self.variant),
+                Cow::Borrowed(self.variant),
                 Value::Map(finish_sorted(self.entries)),
             )))
         }
@@ -1263,7 +1277,9 @@ mod tests {
         let mut attributes = Attributes::new();
         attributes.insert("a", 1u8);
         attributes.insert("b", 2u8);
+
         attributes.insert("a", 3u8);
+
         let names: Vec<&str> = attributes.iter().map(|(name, _)| name).collect();
         assert_eq!(
             (names, attributes.get("a")),
@@ -1277,51 +1293,141 @@ mod tests {
             Value::I64(2) == Value::U64(2),
             Value::I64(-1) == Value::U64(u64::MAX),
         );
+
         assert_eq!(equal, (true, false));
     }
 
     #[test]
-    fn inline_and_heap_strings() {
-        let short = Str::new("adamw");
-        let exact = Str::new("0123456789012345678901");
-        let long = Str::new("https://example.com/very/long/path/to/model.safetensors");
-        assert_eq!(short, "adamw");
-        assert_eq!(exact.len(), 22);
-        assert_eq!(exact, "0123456789012345678901");
-        assert_eq!(
-            long,
-            "https://example.com/very/long/path/to/model.safetensors"
-        );
-        assert_eq!(short.clone(), short);
-        assert_eq!(long.clone(), long);
+    fn a_short_string_reads_back() {
+        let text = "0123456789012345678901";
+
+        assert_eq!(Str::new(text).as_str(), text);
     }
 
     #[test]
-    fn nested() {
+    fn a_long_string_reads_back() {
+        let text = "https://example.com/very/long/path/to/model.safetensors";
+
+        assert_eq!(Str::new(text).as_str(), text);
+    }
+
+    #[test]
+    fn a_string_converts_into_the_same_string() {
+        let text = String::from("https://example.com/very/long/path/to/model.safetensors");
+
+        assert_eq!(String::from(Str::from(text.clone())), text);
+    }
+
+    #[test]
+    fn nested_values_display_like_json() {
         let layers = BTreeMap::from([("hidden", vec![64u32, 64]), ("out", vec![10])]);
         let value = (Some(&layers), None::<u8>);
+
         let text = format!("{} {}", value.0.to_value(), value.1.to_value());
+
         assert_eq!(text, "{hidden: [64, 64], out: [10]} null");
     }
 
     #[cfg(feature = "serde")]
-    #[test]
-    fn serde_direct_matches_semantics() {
-        #[derive(::serde::Serialize)]
-        struct Sample {
-            z: f64,
-            a: f64,
-            b: Option<u32>,
-        }
-        let sample = Sample {
-            z: 1.5,
-            a: f64::NAN,
-            b: Some(7),
-        };
-        let value = super::serde(&sample);
-        assert_eq!(value.to_string(), "{a: null, b: 7, z: 1.5}");
+    mod serde {
+        use super::super::{Value, serde};
+        use std::collections::BTreeMap;
 
-        let bad_map = BTreeMap::from([(1u32, "non-string-key")]);
-        assert_eq!(super::serde(&bad_map), Value::Null);
+        #[derive(::serde::Serialize)]
+        struct Wide {
+            small: i128,
+            large: u128,
+        }
+
+        #[derive(::serde::Serialize)]
+        struct Unordered {
+            z: u8,
+            a: u8,
+        }
+
+        #[test]
+        fn struct_fields_are_sorted_by_name() {
+            let value = serde(&Unordered { z: 1, a: 2 });
+
+            assert_eq!(value.to_string(), "{a: 2, z: 1}");
+        }
+
+        #[test]
+        fn a_float_that_is_not_finite_is_null() {
+            assert_eq!(serde(&f64::NAN), Value::Null);
+        }
+
+        #[test]
+        fn a_non_negative_signed_integer_is_unsigned() {
+            assert!(matches!(serde(&7i32), Value::U64(7)));
+        }
+
+        #[test]
+        fn a_negative_integer_is_signed() {
+            assert!(matches!(serde(&-7i32), Value::I64(-7)));
+        }
+
+        #[test]
+        fn wide_integers_that_fit_64_bits_are_kept() {
+            let value = serde(&Wide {
+                small: -3,
+                large: u128::from(u64::MAX),
+            });
+
+            assert_eq!(
+                value.to_string(),
+                format!("{{large: {}, small: -3}}", u64::MAX)
+            );
+        }
+
+        #[test]
+        fn a_wide_integer_that_does_not_fit_64_bits_fails() {
+            let value = serde(&Wide {
+                small: 0,
+                large: u128::MAX,
+            });
+
+            assert_eq!(value, Value::Null);
+        }
+
+        #[test]
+        fn integer_and_boolean_map_keys_become_strings() {
+            let map = (
+                BTreeMap::from([(1u32, "one")]),
+                BTreeMap::from([(-1i64, "minus one")]),
+                BTreeMap::from([(true, "yes")]),
+            );
+
+            let value = serde(&map);
+
+            assert_eq!(
+                value.to_string(),
+                "[{1: one}, {-1: minus one}, {true: yes}]"
+            );
+        }
+
+        struct Twice;
+
+        impl ::serde::Serialize for Twice {
+            fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use ::serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("a", &1)?;
+                map.serialize_entry("a", &2)?;
+                map.end()
+            }
+        }
+
+        #[test]
+        fn a_repeated_map_key_keeps_the_last_value() {
+            assert_eq!(serde(&Twice).to_string(), "{a: 2}");
+        }
+
+        #[test]
+        fn a_map_key_that_is_a_list_fails() {
+            let map = BTreeMap::from([(vec![1u8], "list")]);
+
+            assert_eq!(serde(&map), Value::Null);
+        }
     }
 }
