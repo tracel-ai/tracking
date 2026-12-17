@@ -19,55 +19,74 @@ const FOLD_KEPT_EACH_END: usize = 3;
 /// ```
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut out = String::new();
+        let mut scratch = String::with_capacity(128);
+        let mut prefix = String::with_capacity(64);
         let (metrics, events, outputs) = (
             self.loose_metrics(),
             self.loose_events(),
             self.loose_outputs(),
         );
-        records(&mut out, metrics, events, outputs, "");
+        write_records(f, &mut scratch, metrics, events, outputs, "")?;
         for root in self.roots() {
-            task(&mut out, self, root, "", "");
+            write_task(f, &mut scratch, &mut prefix, self, root, "")?;
         }
-        f.write_str(&out)
+        Ok(())
     }
 }
 
-fn task(out: &mut String, report: &Report, task_record: &TaskRecord, branch: &str, indent: &str) {
-    let _ = writeln!(out, "{branch}{}", one_line(&label(task_record)));
-    let below = if task_record.children.is_empty() {
-        format!("{indent}  ")
+fn write_task(
+    f: &mut fmt::Formatter<'_>,
+    scratch: &mut String,
+    indent: &mut String,
+    report: &Report,
+    task_record: &TaskRecord,
+    branch: &str,
+) -> fmt::Result {
+    scratch.clear();
+    write_label(scratch, task_record);
+    f.write_str(branch)?;
+    write_one_line(f, scratch)?;
+    f.write_char('\n')?;
+
+    let saved_indent_len = indent.len();
+    if task_record.children.is_empty() {
+        indent.push_str("  ");
     } else {
-        format!("{indent}│ ")
-    };
+        indent.push_str("│ ");
+    }
     let TaskRecord {
         metrics,
         events,
         outputs,
         ..
     } = task_record;
-    records(out, metrics, events, outputs, &below);
+    write_records(f, scratch, metrics, events, outputs, indent)?;
+    indent.truncate(saved_indent_len);
 
     let children: Vec<&TaskRecord> = report.children(task_record).collect();
     let entries = folded(&children);
     let count = entries.len();
     for (index, entry) in entries.into_iter().enumerate() {
-        let (branch, next) = if index + 1 == count {
+        let (child_branch, next_indent) = if index + 1 == count {
             ("└─ ", "   ")
         } else {
             ("├─ ", "│  ")
         };
         match entry {
             Entry::Task(child) => {
-                let branch = format!("{indent}{branch}");
-                let indent = format!("{indent}{next}");
-                task(out, report, child, &branch, &indent);
+                let mut full_branch = String::with_capacity(indent.len() + child_branch.len());
+                full_branch.push_str(indent);
+                full_branch.push_str(child_branch);
+                indent.push_str(next_indent);
+                write_task(f, scratch, indent, report, child, &full_branch)?;
+                indent.truncate(saved_indent_len);
             }
-            Entry::LeftOut(count) => {
-                let _ = writeln!(out, "{indent}{branch}… {count} more");
+            Entry::LeftOut(left_out) => {
+                writeln!(f, "{indent}{child_branch}… {left_out} more")?;
             }
         }
     }
+    Ok(())
 }
 
 enum Entry<'a> {
@@ -81,78 +100,101 @@ fn folded<'a>(children: &[&'a TaskRecord]) -> Vec<Entry<'a>> {
     }
     let head = &children[..FOLD_KEPT_EACH_END];
     let tail = &children[children.len() - FOLD_KEPT_EACH_END..];
-    let mut entries: Vec<Entry<'a>> = head.iter().map(|&child| Entry::Task(child)).collect();
+    let mut entries = Vec::with_capacity(2 * FOLD_KEPT_EACH_END + 1);
+    entries.extend(head.iter().map(|&child| Entry::Task(child)));
     entries.push(Entry::LeftOut(children.len() - 2 * FOLD_KEPT_EACH_END));
     entries.extend(tail.iter().map(|&child| Entry::Task(child)));
     entries
 }
 
 /// `file name=users.csv  ✓ 1.20s  40/40  · writing`
-fn label(task: &TaskRecord) -> String {
-    let mut label = task.name.clone();
-    label.push_str(&attributes(&task.attributes));
-    let _ = write!(label, "  {}", status(task));
+fn write_label(out: &mut String, task: &TaskRecord) {
+    out.push_str(&task.name);
+    write_attributes(out, &task.attributes);
+    out.push_str("  ");
+    write_status(out, task);
     let unit = task.unit.as_deref();
     let moved = task.done > 0 || task.total.is_some();
     match task.total {
         Some(total) => {
-            let done = amount(task.done, unit.filter(|unit| *unit == "B"));
-            let _ = write!(label, "  {done}/{}", amount(total, unit));
+            out.push_str("  ");
+            write_amount(out, task.done, unit.filter(|unit| *unit == "B"));
+            out.push('/');
+            write_amount(out, total, unit);
         }
         None if moved => {
-            let _ = write!(label, "  {}", amount(task.done, unit));
+            out.push_str("  ");
+            write_amount(out, task.done, unit);
         }
         None => {}
     }
     if let Some(message) = &task.message {
-        let _ = write!(label, "  · {message}");
+        let _ = write!(out, "  · {message}");
     }
-    label
 }
 
 /// ` lr=0.001 layers=[64, 64] optimizer={…}`. Maps are shortened to keep one line short.
-fn attributes(attributes: &Attributes) -> String {
-    let mut text = String::new();
+fn write_attributes(out: &mut String, attributes: &Attributes) {
     for (name, value) in attributes.iter() {
         match value {
             Value::Map(_) => {
-                let _ = write!(text, " {name}={{…}}");
+                let _ = write!(out, " {name}={{…}}");
             }
             value => {
-                let _ = write!(text, " {name}={value}");
+                let _ = write!(out, " {name}={value}");
             }
         }
     }
-    text
 }
 
-fn status(task: &TaskRecord) -> String {
+fn write_status(out: &mut String, task: &TaskRecord) {
     let (Some(end), Some(took)) = (&task.end, task.duration()) else {
-        return "running".to_owned();
+        out.push_str("running");
+        return;
     };
-    let took = duration(took);
     match end.outcome {
-        Outcome::Succeeded => format!("✓ {took}"),
-        Outcome::Failed => match &end.reason {
-            Some(reason) => format!("✗ {took} ({reason})"),
-            None => format!("✗ {took}"),
-        },
-        Outcome::Panicked => format!("✗ {took} (panicked)"),
-        Outcome::Cancelled => format!("⊘ {took} (cancelled)"),
-        _ => format!("? {took}"),
+        Outcome::Succeeded => {
+            out.push_str("✓ ");
+            write_duration(out, took);
+        }
+        Outcome::Failed => {
+            out.push_str("✗ ");
+            write_duration(out, took);
+            if let Some(reason) = &end.reason {
+                let _ = write!(out, " ({reason})");
+            }
+        }
+        Outcome::Panicked => {
+            out.push_str("✗ ");
+            write_duration(out, took);
+            out.push_str(" (panicked)");
+        }
+        Outcome::Cancelled => {
+            out.push_str("⊘ ");
+            write_duration(out, took);
+            out.push_str(" (cancelled)");
+        }
+        _ => {
+            out.push_str("? ");
+            write_duration(out, took);
+        }
     }
 }
 
 /// `12`, `12 files`, or a size like `3.2 MiB` when the unit is `B`.
-fn amount(value: u64, unit: Option<&str>) -> String {
+fn write_amount(out: &mut String, value: u64, unit: Option<&str>) {
     match unit {
-        Some("B") => bytes(value),
-        Some(unit) => format!("{value} {unit}"),
-        None => value.to_string(),
+        Some("B") => write_bytes(out, value),
+        Some(unit) => {
+            let _ = write!(out, "{value} {unit}");
+        }
+        None => {
+            let _ = write!(out, "{value}");
+        }
     }
 }
 
-fn bytes(value: u64) -> String {
+fn write_bytes(out: &mut String, value: u64) {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut scaled = value as f64;
     let mut unit = 0;
@@ -161,71 +203,104 @@ fn bytes(value: u64) -> String {
         unit += 1;
     }
     match unit {
-        0 => format!("{value} B"),
-        _ => format!("{scaled:.1} {}", UNITS[unit]),
+        0 => {
+            let _ = write!(out, "{value} B");
+        }
+        _ => {
+            let _ = write!(out, "{scaled:.1} {}", UNITS[unit]);
+        }
     }
 }
 
-fn duration(seconds: f64) -> String {
+fn write_duration(out: &mut String, seconds: f64) {
     if seconds < 60.0 {
-        format!("{seconds:.2}s")
+        let _ = write!(out, "{seconds:.2}s");
     } else {
         let whole = seconds as u64;
-        format!("{}m{:02}s", whole / 60, whole % 60)
+        let _ = write!(out, "{}m{:02}s", whole / 60, whole % 60);
     }
 }
 
-fn records(
-    out: &mut String,
+fn write_records(
+    f: &mut fmt::Formatter<'_>,
+    scratch: &mut String,
     metrics: &[MetricLine],
     events: &[EventLine],
     outputs: &[OutputLine],
     indent: &str,
-) {
+) -> fmt::Result {
     for (name, values) in grouped(metrics, |metric| &metric.name) {
+        scratch.clear();
         match values.as_slice() {
             [metric] => {
-                let _ = writeln!(out, "{indent}= {}", one_line(&metric_text(metric)));
+                write_metric_text(scratch, metric);
+                f.write_str(indent)?;
+                f.write_str("= ")?;
+                write_one_line(f, scratch)?;
+                f.write_char('\n')?;
             }
             values => {
-                let text = format!("{name}: {}", series(values));
-                let _ = writeln!(out, "{indent}~ {}", one_line(&text));
+                scratch.push_str(name);
+                scratch.push_str(": ");
+                write_series(scratch, values);
+                f.write_str(indent)?;
+                f.write_str("~ ")?;
+                write_one_line(f, scratch)?;
+                f.write_char('\n')?;
             }
         }
     }
     for (name, occurrences) in grouped(events, |event| &event.name) {
         match occurrences.as_slice() {
             [event] => {
-                let text = format!("{name}{}", attributes(&event.attributes));
-                let _ = writeln!(out, "{indent}! {}", one_line(&text));
+                scratch.clear();
+                scratch.push_str(name);
+                write_attributes(scratch, &event.attributes);
+                f.write_str(indent)?;
+                f.write_str("! ")?;
+                write_one_line(f, scratch)?;
+                f.write_char('\n')?;
             }
             occurrences => {
-                let _ = writeln!(out, "{indent}! {} ×{}", one_line(name), occurrences.len());
+                f.write_str(indent)?;
+                f.write_str("! ")?;
+                write_one_line(f, name)?;
+                writeln!(f, " ×{}", occurrences.len())?;
             }
         }
     }
     for output in outputs {
-        let value = match output.value.to_string() {
-            value if value.is_empty() => "\"\"".to_owned(),
-            value => value,
-        };
-        let text = format!("{} {value}{}", output.name, attributes(&output.attributes));
-        let _ = writeln!(out, "{indent}→ {}", one_line(&text));
+        scratch.clear();
+        scratch.push_str(&output.name);
+        scratch.push(' ');
+        let val_start = scratch.len();
+        let _ = write!(scratch, "{}", output.value);
+        if scratch.len() == val_start {
+            scratch.push_str("\"\"");
+        }
+        write_attributes(scratch, &output.attributes);
+        f.write_str(indent)?;
+        f.write_str("→ ")?;
+        write_one_line(f, scratch)?;
+        f.write_char('\n')?;
     }
+    Ok(())
 }
 
 /// `latency=3.2 ms ↓`
-fn metric_text(metric: &MetricLine) -> String {
-    let mut text = format!("{}={}", metric.name, number(metric.value));
+fn write_metric_text(out: &mut String, metric: &MetricLine) {
+    out.push_str(&metric.name);
+    out.push('=');
+    write_number(out, metric.value);
     if let Some(unit) = &metric.unit {
-        let _ = write!(text, " {unit}");
+        out.push(' ');
+        out.push_str(unit);
     }
     match metric.better {
-        Some(Better::Higher) => text.push_str(" ↑"),
-        Some(Better::Lower) => text.push_str(" ↓"),
+        Some(Better::Higher) => out.push_str(" ↑"),
+        Some(Better::Lower) => out.push_str(" ↓"),
         _ => {}
     }
-    text
 }
 
 /// Groups items by name, in order of first appearance.
@@ -235,50 +310,65 @@ fn grouped<'a, T>(items: &'a [T], name: impl Fn(&T) -> &str) -> Vec<(&'a str, Ve
         let item_name = name(item);
         match groups.iter_mut().find(|(group, _)| *group == item_name) {
             Some((_, group)) => group.push(item),
-            None => groups.push((name(item), vec![item])),
+            None => groups.push((item_name, vec![item])),
         }
     }
     groups
 }
 
 /// `120 values, 1.9 → 0.29`
-fn series(values: &[&MetricLine]) -> String {
+fn write_series(out: &mut String, values: &[&MetricLine]) {
     let (Some(first), Some(last)) = (values.first(), values.last()) else {
-        return String::new();
+        return;
     };
-    format!(
-        "{} values, {} → {}",
-        values.len(),
-        number(first.value),
-        number(last.value)
-    )
+    let _ = write!(out, "{} values, ", values.len());
+    write_number(out, first.value);
+    out.push_str(" → ");
+    write_number(out, last.value);
 }
 
 /// Fewer decimals for larger numbers, without trailing zeros: `0.78`, `41.5`, `2`, `47988`,
 /// `NaN`.
-fn number(value: f64) -> String {
+fn write_number(out: &mut String, value: f64) {
     if !value.is_finite() {
-        return value.to_string();
+        let _ = write!(out, "{value}");
+        return;
     }
     let decimals = match value.abs() {
-        abs if abs >= 1000.0 => return format!("{value:.0}"),
+        abs if abs >= 1000.0 => {
+            let _ = write!(out, "{value:.0}");
+            return;
+        }
         abs if abs >= 100.0 => 1,
         abs if abs >= 10.0 => 2,
         _ => 4,
     };
-    let fixed = format!("{value:.decimals$}");
-    fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+    let start = out.len();
+    let _ = write!(out, "{value:.decimals$}");
+    let trimmed_len = out[start..]
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .len();
+    out.truncate(start + trimmed_len);
 }
 
-/// Text on one line: a newline becomes `⏎` and other control characters become spaces, so
-/// a value can't break the tree or the terminal.
-fn one_line(text: &str) -> String {
-    text.chars()
-        .filter(|&c| c != '\r')
-        .map(|c| match c {
-            '\n' => '⏎',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect()
+/// Writes `text` on one line: a newline becomes `⏎` and other control characters become
+/// spaces, so a value can't break the tree or the terminal.
+fn write_one_line(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    // Unicode Cc control chars are U+0000..=U+001F, U+007F, and U+0080..=U+009F (UTF-8 lead 0xC2).
+    if !text.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xC2) {
+        return f.write_str(text);
+    }
+    if !text.chars().any(char::is_control) {
+        return f.write_str(text);
+    }
+    for c in text.chars() {
+        match c {
+            '\r' => {}
+            '\n' => f.write_char('⏎')?,
+            c if c.is_control() => f.write_char(' ')?,
+            c => f.write_char(c)?,
+        }
+    }
+    Ok(())
 }

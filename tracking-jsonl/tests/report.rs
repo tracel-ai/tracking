@@ -69,7 +69,7 @@ fn round_trip() {
     );
     assert_eq!(
         (build.outputs[0].name.as_str(), &build.outputs[0].value),
-        ("binary", &Value::String("target/app".into()))
+        ("binary", &Value::string("target/app"))
     );
     assert_eq!(build.duration(), Some(2.5));
     let end = build.end.as_ref().unwrap();
@@ -275,6 +275,28 @@ fn output_without_value_is_null() {
         (outputs[0].value.clone(), report.skipped()),
         (Value::Null, 0)
     );
+}
+
+#[test]
+fn type_key_not_first_still_parses() {
+    let lines = [
+        r#"{"task":"a.1","name":"import","time":1,"type":"task_start","attributes":{"k":1}}"#
+            .to_owned(),
+        r#"{"value":42.5,"name":"speed","task":"a.1","time":2,"type":"metric","better":"higher"}"#
+            .to_owned(),
+        r#"{"outcome":"succeeded","task":"a.1","duration":1.0,"time":3,"type":"task_end"}"#
+            .to_owned(),
+    ];
+    let report = report(&lines);
+    let import = report.get("a.1").unwrap();
+    assert_eq!(import.name, "import");
+    assert_eq!(import.attributes.get("k"), Some(&Value::U64(1)));
+    assert_eq!(import.metric("speed").map(|m| m.value), Some(42.5));
+    assert_eq!(
+        import.end.as_ref().map(|e| e.outcome),
+        Some(Outcome::Succeeded)
+    );
+    assert_eq!(report.skipped(), 0);
 }
 
 #[test]

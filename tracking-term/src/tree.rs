@@ -46,6 +46,8 @@ pub struct Node {
     pub task: Task,
     parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Children that are not done: open, or ended with a task under them still open.
+    open_children: usize,
     /// Finished children removed to save memory.
     pub dropped: usize,
     pub end: Option<End>,
@@ -88,10 +90,12 @@ impl Tree {
             Some(parent) => parent.children.push(id),
             None => self.roots.push(id),
         }
+        self.opened(parent);
         let node = Node {
             task,
             parent,
             children: Vec::new(),
+            open_children: 0,
             dropped: 0,
             end: None,
             metrics: Vec::new(),
@@ -115,6 +119,10 @@ impl Tree {
         if let Some(child_node) = self.nodes.get_mut(&child) {
             child_node.parent = Some(parent);
         }
+        match self.is_done(child) {
+            true => self.compact(parent),
+            false => self.opened(Some(parent)),
+        }
     }
 
     /// Removes one task. Its children become roots, and are returned.
@@ -125,6 +133,9 @@ impl Tree {
         match node.parent.and_then(|parent| self.nodes.get_mut(&parent)) {
             Some(parent) => parent.children.retain(|&child| child != task),
             None => self.roots.retain(|&root| root != task),
+        }
+        if !node.is_done() {
+            self.closed(node.parent);
         }
         for child in &node.children {
             if let Some(child) = self.nodes.get_mut(child) {
@@ -160,15 +171,18 @@ impl Tree {
     /// Returns the root of the task if it and everything under it have now ended.
     ///
     /// A task can end before its children, so a root stays in the tree until the last task
-    /// under it ends.
+    /// under it ends. A task ends once: a second end is ignored.
     pub fn end(&mut self, task: NodeId, end: End) -> Option<NodeId> {
-        self.nodes.get_mut(&task)?.end = Some(end);
-        let mut task = task;
-        while let Some(parent) = self.nodes.get(&task)?.parent {
-            self.compact(parent);
-            task = parent;
+        let node = self.nodes.get_mut(&task)?;
+        if node.end.is_some() {
+            return None;
         }
-        self.is_done(task).then_some(task)
+        node.end = Some(end);
+        if let Some(parent) = node.is_done().then_some(node.parent) {
+            self.closed(parent);
+        }
+        let root = self.root_of(task);
+        self.is_done(root).then_some(root)
     }
 
     /// Records the metric's value on the task. Returns the metric if the task isn't in the
@@ -230,15 +244,11 @@ impl Tree {
         let Some(node) = self.nodes.get(&parent) else {
             return;
         };
-        let finished: Vec<NodeId> = node
-            .children
-            .iter()
-            .copied()
-            .filter(|&child| self.is_done(child))
-            .collect();
-        if finished.len() <= 2 * KEPT_EACH_END {
+        let is_finished = |child: &NodeId| self.is_done(*child);
+        if node.children.iter().filter(|child| is_finished(child)).count() <= 2 * KEPT_EACH_END {
             return;
         }
+        let finished: Vec<NodeId> = node.children.iter().copied().filter(is_finished).collect();
         let removed = &finished[KEPT_EACH_END..finished.len() - KEPT_EACH_END];
         for &child in removed {
             self.remove(child);
@@ -251,9 +261,41 @@ impl Tree {
 
     /// Returns `true` if the task and every task under it have ended.
     pub fn is_done(&self, task: NodeId) -> bool {
-        self.nodes.get(&task).is_some_and(|node| {
-            node.end.is_some() && node.children.iter().all(|&child| self.is_done(child))
-        })
+        self.nodes.get(&task).is_some_and(Node::is_done)
+    }
+
+    /// Counts a child of `parent` that is not done. A parent that was done is not any more,
+    /// so its own parent counts it too.
+    fn opened(&mut self, mut parent: Option<NodeId>) {
+        while let Some(node) = parent.and_then(|parent| self.nodes.get_mut(&parent)) {
+            let was_done = node.is_done();
+            node.open_children += 1;
+            if !was_done {
+                return;
+            }
+            parent = node.parent;
+        }
+    }
+
+    /// Uncounts a child of `parent` that is done or gone. A parent that is now done is
+    /// uncounted by its own parent in turn.
+    fn closed(&mut self, mut parent: Option<NodeId>) {
+        while let Some(id) = parent {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                return;
+            };
+            node.open_children -= 1;
+            let next = node.is_done().then_some(node.parent);
+            self.compact(id);
+            parent = next.flatten();
+        }
+    }
+
+    fn root_of(&self, mut task: NodeId) -> NodeId {
+        while let Some(parent) = self.nodes.get(&task).and_then(|node| node.parent) {
+            task = parent;
+        }
+        task
     }
 
     /// Returns `true` if `task` is `ancestor` or below it.
@@ -279,6 +321,13 @@ impl Tree {
 
     fn node_mut(&mut self, task: Option<NodeId>) -> Option<&mut Node> {
         self.nodes.get_mut(&task?)
+    }
+}
+
+impl Node {
+    /// Returns `true` if the task and every task under it have ended.
+    fn is_done(&self) -> bool {
+        self.end.is_some() && self.open_children == 0
     }
 }
 

@@ -6,7 +6,9 @@
 //! other languages.
 
 use crate::json;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
@@ -18,7 +20,7 @@ pub const VERSION: u32 = 1;
 /// One line of a report.
 ///
 /// [`Display`](fmt::Display) writes it as JSON without a newline, and [`FromStr`] reads it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Line {
@@ -37,8 +39,305 @@ pub enum Line {
     /// A task ended.
     TaskEnd(TaskEndLine),
     /// A type this version doesn't know. Writing it back writes only its type, `unknown`.
+    Unknown,
+}
+
+/// Fallback representation used only when `"type"` is not the first JSON key.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TaggedLine {
+    Process(ProcessLine),
+    TaskStart(TaskStartLine),
+    TaskUpdate(TaskUpdateLine),
+    Metric(MetricLine),
+    Event(EventLine),
+    Output(OutputLine),
+    TaskEnd(TaskEndLine),
     #[serde(other)]
     Unknown,
+}
+
+impl From<TaggedLine> for Line {
+    fn from(line: TaggedLine) -> Line {
+        match line {
+            TaggedLine::Process(v) => Line::Process(v),
+            TaggedLine::TaskStart(v) => Line::TaskStart(v),
+            TaggedLine::TaskUpdate(v) => Line::TaskUpdate(v),
+            TaggedLine::Metric(v) => Line::Metric(v),
+            TaggedLine::Event(v) => Line::Event(v),
+            TaggedLine::Output(v) => Line::Output(v),
+            TaggedLine::TaskEnd(v) => Line::TaskEnd(v),
+            TaggedLine::Unknown => Line::Unknown,
+        }
+    }
+}
+
+struct MetricNumber(f64);
+
+impl<'de> Deserialize<'de> for MetricNumber {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<MetricNumber, D::Error> {
+        json::deserialize_number(deserializer).map(MetricNumber)
+    }
+}
+
+/// Custom `Deserialize` that streams directly from the JSON object when `"type"` is the
+/// first key (avoiding serde's internally-tagged `Content` AST buffering), falling back to
+/// buffering only when `"type"` appears later.
+impl<'de> Deserialize<'de> for Line {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Line, D::Error> {
+        struct LineVisitor;
+
+        impl<'de> Visitor<'de> for LineVisitor {
+            type Value = Line;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a report line object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Line, A::Error> {
+                let Some(first_key) = map.next_key::<Cow<'de, str>>()? else {
+                    return Err(de::Error::missing_field("type"));
+                };
+                if first_key == "type" {
+                    let tag: Cow<'de, str> = map.next_value()?;
+                    return match tag.as_ref() {
+                        "process" => deserialize_process(map).map(Line::Process),
+                        "task_start" => deserialize_task_start(map).map(Line::TaskStart),
+                        "task_update" => deserialize_task_update(map).map(Line::TaskUpdate),
+                        "metric" => deserialize_metric(map).map(Line::Metric),
+                        "event" => deserialize_event(map).map(Line::Event),
+                        "output" => deserialize_output(map).map(Line::Output),
+                        "task_end" => deserialize_task_end(map).map(Line::TaskEnd),
+                        _ => {
+                            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                            Ok(Line::Unknown)
+                        }
+                    };
+                }
+                // Fallback for JSON objects where `"type"` is not the first key.
+                let mut obj = serde_json::Map::new();
+                obj.insert(first_key.into_owned(), map.next_value()?);
+                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                    obj.insert(k, v);
+                }
+                let tagged: TaggedLine = serde_json::from_value(serde_json::Value::Object(obj))
+                    .map_err(de::Error::custom)?;
+                Ok(tagged.into())
+            }
+        }
+
+        deserializer.deserialize_map(LineVisitor)
+    }
+}
+
+fn deserialize_process<'de, A: MapAccess<'de>>(mut map: A) -> Result<ProcessLine, A::Error> {
+    let mut version = None;
+    let mut origin = None;
+    let mut pid = None;
+    let mut parent = None;
+    let mut cwd = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "version" => version = Some(map.next_value()?),
+            "origin" => origin = Some(map.next_value()?),
+            "pid" => pid = Some(map.next_value()?),
+            "parent" => parent = map.next_value()?,
+            "cwd" => cwd = map.next_value()?,
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(ProcessLine {
+        version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+        origin: origin.ok_or_else(|| de::Error::missing_field("origin"))?,
+        pid: pid.ok_or_else(|| de::Error::missing_field("pid"))?,
+        parent,
+        cwd,
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
+}
+
+fn deserialize_task_start<'de, A: MapAccess<'de>>(mut map: A) -> Result<TaskStartLine, A::Error> {
+    let mut task = None;
+    let mut parent = None;
+    let mut name = None;
+    let mut attributes = None;
+    let mut unit = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "task" => task = Some(map.next_value()?),
+            "parent" => parent = map.next_value()?,
+            "name" => name = Some(map.next_value()?),
+            "attributes" => attributes = Some(map.next_value()?),
+            "unit" => unit = map.next_value()?,
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(TaskStartLine {
+        task: task.ok_or_else(|| de::Error::missing_field("task"))?,
+        parent,
+        name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+        attributes: attributes.unwrap_or_default(),
+        unit,
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
+}
+
+fn deserialize_task_update<'de, A: MapAccess<'de>>(mut map: A) -> Result<TaskUpdateLine, A::Error> {
+    let mut task = None;
+    let mut done = None;
+    let mut total = None;
+    let mut message = None;
+    let mut attributes = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "task" => task = Some(map.next_value()?),
+            "done" => done = map.next_value()?,
+            "total" => total = map.next_value()?,
+            "message" => message = map.next_value()?,
+            "attributes" => attributes = Some(map.next_value()?),
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(TaskUpdateLine {
+        task: task.ok_or_else(|| de::Error::missing_field("task"))?,
+        done,
+        total,
+        message,
+        attributes: attributes.unwrap_or_default(),
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
+}
+
+fn deserialize_metric<'de, A: MapAccess<'de>>(mut map: A) -> Result<MetricLine, A::Error> {
+    let mut task = None;
+    let mut origin = None;
+    let mut name = None;
+    let mut value = None;
+    let mut unit = None;
+    let mut better = None;
+    let mut attributes = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "task" => task = map.next_value()?,
+            "origin" => origin = map.next_value()?,
+            "name" => name = Some(map.next_value()?),
+            "value" => value = Some(map.next_value::<MetricNumber>()?.0),
+            "unit" => unit = map.next_value()?,
+            "better" => better = map.next_value()?,
+            "attributes" => attributes = Some(map.next_value()?),
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(MetricLine {
+        task,
+        origin,
+        name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+        value: value.ok_or_else(|| de::Error::missing_field("value"))?,
+        unit,
+        better,
+        attributes: attributes.unwrap_or_default(),
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
+}
+
+fn deserialize_event<'de, A: MapAccess<'de>>(mut map: A) -> Result<EventLine, A::Error> {
+    let mut task = None;
+    let mut origin = None;
+    let mut name = None;
+    let mut attributes = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "task" => task = map.next_value()?,
+            "origin" => origin = map.next_value()?,
+            "name" => name = Some(map.next_value()?),
+            "attributes" => attributes = Some(map.next_value()?),
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(EventLine {
+        task,
+        origin,
+        name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+        attributes: attributes.unwrap_or_default(),
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
+}
+
+fn deserialize_output<'de, A: MapAccess<'de>>(mut map: A) -> Result<OutputLine, A::Error> {
+    let mut task = None;
+    let mut origin = None;
+    let mut name = None;
+    let mut value = None;
+    let mut attributes = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "task" => task = map.next_value()?,
+            "origin" => origin = map.next_value()?,
+            "name" => name = Some(map.next_value()?),
+            "value" => value = Some(map.next_value()?),
+            "attributes" => attributes = Some(map.next_value()?),
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(OutputLine {
+        task,
+        origin,
+        name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+        value: value.unwrap_or(Value::Null),
+        attributes: attributes.unwrap_or_default(),
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
+}
+
+fn deserialize_task_end<'de, A: MapAccess<'de>>(mut map: A) -> Result<TaskEndLine, A::Error> {
+    let mut task = None;
+    let mut outcome = None;
+    let mut reason = None;
+    let mut duration = None;
+    let mut time = None;
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "task" => task = Some(map.next_value()?),
+            "outcome" => outcome = Some(map.next_value()?),
+            "reason" => reason = map.next_value()?,
+            "duration" => duration = map.next_value()?,
+            "time" => time = Some(map.next_value()?),
+            _ => {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+    }
+    Ok(TaskEndLine {
+        task: task.ok_or_else(|| de::Error::missing_field("task"))?,
+        outcome: outcome.ok_or_else(|| de::Error::missing_field("outcome"))?,
+        reason,
+        duration,
+        time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+    })
 }
 
 impl fmt::Display for Line {

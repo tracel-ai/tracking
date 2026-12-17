@@ -42,12 +42,13 @@ use tracking_core::Attributes;
 pub struct Report {
     tasks: Vec<TaskRecord>,
     index: HashMap<String, usize>,
-    roots: Vec<String>,
+    roots: Vec<usize>,
     loose: Loose,
     skipped: usize,
     processes: Processes,
-    /// Maps a parent that hasn't started yet to the tasks waiting for it, in start order.
-    waiting: HashMap<String, Vec<String>>,
+    /// Maps a parent that hasn't started yet to the indices of the tasks waiting for it, in
+    /// start order.
+    waiting: HashMap<String, Vec<usize>>,
 }
 
 /// Metrics, events and outputs recorded with no task.
@@ -130,7 +131,9 @@ impl TaskRecord {
             self.total = update.total;
             self.message = update.message;
         }
-        self.attributes.extend(update.attributes);
+        if !update.attributes.is_empty() {
+            self.attributes.extend(update.attributes);
+        }
     }
 }
 
@@ -149,10 +152,13 @@ impl Report {
     ///
     /// Lines that can't be parsed, like a line cut short by a killed process, are skipped
     /// and counted in [`Report::skipped`].
-    pub fn from_reader(reader: impl BufRead) -> io::Result<Report> {
+    pub fn from_reader(mut reader: impl BufRead) -> io::Result<Report> {
         let mut report = Report::new();
-        for line in reader.lines() {
-            report.push(&line?);
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            let trimmed = line.trim_end_matches(['\n', '\r']);
+            report.push(trimmed);
+            line.clear();
         }
         Ok(report)
     }
@@ -172,7 +178,7 @@ impl Report {
 
     /// Returns the root tasks, in the order they started.
     pub fn roots(&self) -> impl Iterator<Item = &TaskRecord> {
-        self.roots.iter().filter_map(|id| self.get(id))
+        self.roots.iter().map(|&index| &self.tasks[index])
     }
 
     /// Returns the children of `task`, in the order they started.
@@ -271,53 +277,55 @@ impl Report {
             return;
         }
         let parent = self.processes.parent_of(&start);
-        let id = start.task.clone();
-        self.index.insert(id.clone(), self.tasks.len());
+        let index = self.tasks.len();
+        self.index.insert(start.task.clone(), index);
         self.tasks.push(TaskRecord::new(start));
-        match parent {
-            Some(parent) if parent == id => self.roots.push(id.clone()),
-            Some(parent) if self.index.contains_key(&parent) => self.link(&id, &parent),
-            Some(parent) => {
-                self.waiting.entry(parent).or_default().push(id.clone());
-                self.roots.push(id.clone());
+        match parent.map(|parent| (self.index.get(&parent).copied(), parent)) {
+            Some((Some(parent), _)) if parent != index => self.link(index, parent),
+            Some((None, parent)) => {
+                self.waiting.entry(parent).or_default().push(index);
+                self.roots.push(index);
             }
-            None => self.roots.push(id.clone()),
+            _ => self.roots.push(index),
         }
-        if let Some(mut children) = self.waiting.remove(&id) {
+        if let Some(mut children) = self.waiting.remove(&self.tasks[index].id) {
             // A child that is also an ancestor would make a loop, so it stays a root.
-            children.retain(|child| !self.has_ancestor(&id, child));
-            let linked: HashSet<&String> = children.iter().collect();
+            children.retain(|&child| !self.has_ancestor(index, child));
+            let linked: HashSet<usize> = children.iter().copied().collect();
             self.roots.retain(|root| !linked.contains(root));
-            for child in &children {
-                self.link(child, &id);
+            for child in children {
+                self.link(child, index);
             }
         }
     }
 
-    fn link(&mut self, child: &str, parent: &str) {
-        let parent_index = self.index[parent];
-        self.tasks[parent_index].children.push(child.to_owned());
-        let child_index = self.index[child];
-        self.tasks[child_index].parent = Some(parent.to_owned());
+    fn link(&mut self, child_index: usize, parent_index: usize) {
+        let child_id = self.tasks[child_index].id.clone();
+        let parent_id = self.tasks[parent_index].id.clone();
+        self.tasks[parent_index].children.push(child_id);
+        self.tasks[child_index].parent = Some(parent_id);
     }
 
-    /// Returns `true` if `ancestor` is above `task` in the tree.
-    fn has_ancestor(&self, task: &str, ancestor: &str) -> bool {
-        let mut task = self.get(task);
-        while let Some(parent) = task.and_then(|task| task.parent.as_deref()) {
-            if parent == ancestor {
+    /// Returns `true` if `ancestor_index` is above `task_index` in the tree.
+    fn has_ancestor(&self, task_index: usize, ancestor_index: usize) -> bool {
+        let ancestor_id = &self.tasks[ancestor_index].id;
+        let mut current = Some(&self.tasks[task_index]);
+        while let Some(parent) = current.and_then(|task| task.parent.as_deref()) {
+            if parent == ancestor_id {
                 return true;
             }
-            task = self.get(parent);
+            current = self.get(parent);
         }
         false
     }
 
+    #[inline]
     fn task_mut(&mut self, id: &str) -> Option<&mut TaskRecord> {
         let index = *self.index.get(id)?;
         Some(&mut self.tasks[index])
     }
 
+    #[inline]
     fn attached_to(&mut self, task: Option<&str>) -> Option<&mut TaskRecord> {
         self.task_mut(task?)
     }
