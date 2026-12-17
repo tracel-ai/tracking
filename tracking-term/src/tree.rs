@@ -245,7 +245,13 @@ impl Tree {
             return;
         };
         let is_finished = |child: &NodeId| self.is_done(*child);
-        if node.children.iter().filter(|child| is_finished(child)).count() <= 2 * KEPT_EACH_END {
+        if node
+            .children
+            .iter()
+            .filter(|child| is_finished(child))
+            .count()
+            <= 2 * KEPT_EACH_END
+        {
             return;
         }
         let finished: Vec<NodeId> = node.children.iter().copied().filter(is_finished).collect();

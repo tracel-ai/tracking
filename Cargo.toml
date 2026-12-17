@@ -14,7 +14,6 @@ tracking = { path = "tracking", version = "0.1.0" }
 tracking-core = { path = "tracking-core", version = "0.1.0" }
 tracking-macros = { path = "tracking-macros", version = "0.1.0" }
 tracking-jsonl = { path = "tracking-jsonl", version = "0.1.0" }
-tracking-term = { path = "tracking-term", version = "0.1.0" }
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 pin-project-lite = "0.2"
 serde = { version = "1", features = ["derive"] }

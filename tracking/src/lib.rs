@@ -161,7 +161,7 @@ pub fn inc(delta: u64) {
 /// tracking::set_message("compiling 12 of 40 crates");
 /// ```
 #[inline]
-pub fn set_message(message: impl Into<String>) {
+pub fn set_message(message: impl AsRef<str>) {
     tracking_core::__private::set_message_current(message);
 }
 

@@ -97,14 +97,21 @@ pub(crate) fn has_active() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
 }
 
+/// Counts a task started with a scoped subscriber, until a [`ScopedTaskEnded`] is dropped.
 #[inline]
-pub(crate) fn inc_scoped_task() {
+pub(crate) fn scoped_task_started() {
     ACTIVE.fetch_add(1, Ordering::Release);
 }
 
-#[inline]
-pub(crate) fn dec_scoped_task() {
-    ACTIVE.fetch_sub(1, Ordering::Release);
+/// Uncounts a task counted by [`scoped_task_started`] when dropped, even if the subscriber
+/// panics while it reports the end.
+pub(crate) struct ScopedTaskEnded;
+
+impl Drop for ScopedTaskEnded {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Release);
+    }
 }
 
 #[inline]
@@ -301,3 +308,6 @@ macro_rules! impl_tuple {
 impl_tuple!(A, B);
 impl_tuple!(A, B, C);
 impl_tuple!(A, B, C, D);
+
+#[cfg(test)]
+mod tests;

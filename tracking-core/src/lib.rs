@@ -11,6 +11,8 @@
 
 mod builder;
 mod task;
+#[cfg(test)]
+mod testing;
 
 pub mod process;
 pub mod record;

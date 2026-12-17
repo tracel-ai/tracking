@@ -76,12 +76,13 @@ impl TaskView {
 
     /// Returns a copy of the task's attributes as they are now.
     pub fn attributes(&self) -> Attributes {
-        self.state.attributes()
+        Attributes::clone(&self.state.attributes())
     }
 
-    /// Calls `f` with a reference to the task's attributes, without cloning them.
+    /// Calls `f` with the task's attributes as they are now, without copying them. The task
+    /// can change while `f` runs, without `f` seeing it.
     pub fn with_attributes<R>(&self, f: impl FnOnce(&Attributes) -> R) -> R {
-        self.state.with_attributes(f)
+        f(&self.state.attributes())
     }
 
     /// Returns the unit of the task's steps, like `"B"` for bytes, if one was set.
@@ -107,12 +108,13 @@ impl TaskView {
     /// Returns the task's message, if one is set. See
     /// [`Task::set_message`](crate::Task::set_message).
     pub fn message(&self) -> Option<String> {
-        self.state.message()
+        self.state.message().map(|message| message.to_string())
     }
 
-    /// Calls `f` with a reference to the task's message, without cloning it.
+    /// Calls `f` with the task's message as it is now, without copying it. The task can
+    /// change while `f` runs, without `f` seeing it.
     pub fn with_message<R>(&self, f: impl FnOnce(Option<&str>) -> R) -> R {
-        self.state.with_message(f)
+        f(self.state.message().as_deref())
     }
 
     /// Returns `true` if the task has ended.
