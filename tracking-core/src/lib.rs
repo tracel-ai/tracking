@@ -19,7 +19,10 @@ pub mod value;
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::task::inc_current;
+    pub use crate::builder::{child_task, reserve_attrs};
+    pub use crate::task::{
+        event_current, inc_current, metric_current, output_current, set_message_current,
+    };
 }
 
 pub use builder::{EventBuilder, MetricBuilder, OutputBuilder, TaskBuilder};
@@ -28,4 +31,4 @@ pub use subscriber::{
     with_subscriber,
 };
 pub use task::{Entered, EnteredTask, Progress, Task, TaskId};
-pub use value::{Attributes, ToValue, Value};
+pub use value::{Attributes, Str, ToValue, Value};

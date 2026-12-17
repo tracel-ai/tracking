@@ -9,6 +9,7 @@
 
 use crate::Task;
 use crate::record::Record;
+use crate::task::State;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
@@ -30,18 +31,33 @@ pub trait Subscriber: Send + Sync + 'static {
 }
 
 /// A subscriber shared by the tasks started with it.
+///
+/// The global subscriber is stored as a `'static` trait object reference so cloning it
+/// never touches an atomic reference count.
 #[derive(Clone)]
-pub(crate) struct Dispatch(Arc<dyn Subscriber>);
+pub(crate) enum Dispatch {
+    Global(&'static dyn Subscriber),
+    Scoped(Arc<dyn Subscriber>),
+}
 
 impl Dispatch {
     /// Sends `record` to the subscriber, unless this thread is already inside one.
+    #[inline]
     pub(crate) fn emit(&self, record: &Record) {
         let entered = DISPATCHING.try_with(|dispatching| !dispatching.replace(true));
         if entered != Ok(true) {
             return;
         }
         let _reset = Reset;
-        self.0.on_record(record);
+        match self {
+            Dispatch::Global(subscriber) => subscriber.on_record(record),
+            Dispatch::Scoped(subscriber) => subscriber.on_record(record),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_scoped(&self) -> bool {
+        matches!(self, Dispatch::Scoped(_))
     }
 }
 
@@ -54,25 +70,49 @@ impl fmt::Debug for Dispatch {
 struct Reset;
 
 impl Drop for Reset {
+    #[inline]
     fn drop(&mut self) {
         let _ = DISPATCHING.try_with(|dispatching| dispatching.set(false));
     }
 }
 
-static GLOBAL: OnceLock<Dispatch> = OnceLock::new();
+static GLOBAL: OnceLock<&'static dyn Subscriber> = OnceLock::new();
 
 /// Number of subscribers set for threads. When zero, the thread-local is not checked.
 static SCOPED: AtomicUsize = AtomicUsize::new(0);
+
+/// Count of active global subscriber (0 or 1), active scoped guards, and live tasks
+/// attached to scoped subscribers. When zero, no subscriber exists anywhere in the
+/// process and every reporting call can return without touching thread-locals.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static LOCAL: RefCell<Option<Dispatch>> = const { RefCell::new(None) };
     static DISPATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Returns `true` if any global subscriber, scoped subscriber, or live scoped task exists.
+#[inline]
+pub(crate) fn has_active() -> bool {
+    ACTIVE.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub(crate) fn inc_scoped_task() {
+    ACTIVE.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn dec_scoped_task() {
+    ACTIVE.fetch_sub(1, Ordering::Release);
+}
+
+#[inline]
 fn dispatching() -> bool {
     DISPATCHING.try_with(Cell::get).unwrap_or(true)
 }
 
+#[inline]
 fn scoped() -> Option<Dispatch> {
     if SCOPED.load(Ordering::Relaxed) == 0 {
         return None;
@@ -83,38 +123,69 @@ fn scoped() -> Option<Dispatch> {
         .flatten()
 }
 
-/// The subscriber for a record with no task.
-pub(crate) fn current() -> Option<Dispatch> {
-    if dispatching() {
-        return None;
-    }
-    scoped().or_else(|| GLOBAL.get().cloned())
+#[inline]
+fn global() -> Option<Dispatch> {
+    GLOBAL.get().copied().map(Dispatch::Global)
 }
 
-/// The subscriber for a new child of `parent`.
-pub(crate) fn for_child(parent: &Task) -> Option<Dispatch> {
+/// The subscriber for a new child of an optional parent `state` (caller already checked `has_active`).
+#[inline]
+pub(crate) fn for_child_state(parent: Option<&State>) -> Option<Dispatch> {
     if dispatching() {
         return None;
     }
     scoped()
-        .or_else(|| parent.dispatch())
-        .or_else(|| GLOBAL.get().cloned())
+        .or_else(|| parent.map(State::dispatch))
+        .or_else(global)
 }
 
-/// The subscriber for a record of `task`, or of no task if it is disabled.
-pub(crate) fn for_record(task: &Task) -> Option<Dispatch> {
+/// The subscriber for a new child of `parent`.
+#[inline]
+pub(crate) fn for_child(parent: &Task) -> Option<Dispatch> {
+    if !has_active() || dispatching() {
+        return None;
+    }
+    scoped().or_else(|| parent.dispatch()).or_else(global)
+}
+
+/// The subscriber for a record of `state` when already known enabled.
+#[inline]
+pub(crate) fn for_enabled_state(state: &State) -> Option<Dispatch> {
     if dispatching() {
         return None;
     }
-    task.dispatch().or_else(current)
+    Some(state.dispatch())
+}
+
+/// The subscriber for a record of an optional `state` (caller already checked `has_active`).
+#[inline]
+pub(crate) fn for_record_state(state: Option<&State>) -> Option<Dispatch> {
+    if dispatching() {
+        return None;
+    }
+    state.map(State::dispatch).or_else(scoped).or_else(global)
+}
+
+/// The subscriber for a record when no task is attached.
+#[inline]
+pub(crate) fn for_loose_record() -> Option<Dispatch> {
+    if !has_active() || dispatching() {
+        return None;
+    }
+    scoped().or_else(global)
 }
 
 /// Sets the global subscriber.
 ///
 /// Returns an error if one is already set. Tasks started before this stay disabled.
 pub fn set_global_subscriber(subscriber: impl Subscriber) -> Result<(), SetGlobalSubscriberError> {
-    let mut subscriber = Some(Dispatch(Arc::new(subscriber)));
-    GLOBAL.get_or_init(|| subscriber.take().unwrap());
+    let mut subscriber = Some(subscriber);
+    GLOBAL.get_or_init(|| {
+        let subscriber = subscriber.take().unwrap();
+        let leaked: &'static dyn Subscriber = Box::leak(Box::new(subscriber));
+        ACTIVE.fetch_add(1, Ordering::Release);
+        leaked
+    });
     match subscriber {
         Some(_) => Err(SetGlobalSubscriberError(())),
         None => Ok(()),
@@ -137,9 +208,10 @@ pub fn set_global_subscriber(subscriber: impl Subscriber) -> Result<(), SetGloba
 /// assert!(!task.is_disabled());
 /// ```
 pub fn set_default(subscriber: impl Subscriber) -> DefaultGuard {
-    let dispatch = Dispatch(Arc::new(subscriber));
+    let dispatch = Dispatch::Scoped(Arc::new(subscriber));
     let previous = LOCAL.with(|local| local.replace(Some(dispatch)));
     SCOPED.fetch_add(1, Ordering::Relaxed);
+    ACTIVE.fetch_add(1, Ordering::Release);
     DefaultGuard {
         previous,
         _not_send: PhantomData,
@@ -170,6 +242,7 @@ impl Drop for DefaultGuard {
         let previous = self.previous.take();
         let _ = LOCAL.try_with(|local| local.replace(previous));
         SCOPED.fetch_sub(1, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::Release);
     }
 }
 

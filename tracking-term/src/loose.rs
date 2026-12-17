@@ -36,7 +36,7 @@ mod tests {
     }
 
     fn text() -> Value {
-        Value::String("users".to_owned())
+        Value::String("users".into())
     }
 
     fn tree_with_task() -> Tree {

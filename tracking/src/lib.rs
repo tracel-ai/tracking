@@ -124,8 +124,8 @@ pub use subscriber::{
     with_subscriber,
 };
 pub use tracking_core::{
-    Attributes, Entered, EnteredTask, EventBuilder, MetricBuilder, OutputBuilder, Progress, Task,
-    TaskBuilder, TaskId, ToValue, Value, process, record, value,
+    Attributes, Entered, EnteredTask, EventBuilder, MetricBuilder, OutputBuilder, Progress, Str,
+    Task, TaskBuilder, TaskId, ToValue, Value, process, record, value,
 };
 #[cfg(feature = "macros")]
 pub use tracking_macros::instrument;
@@ -160,8 +160,9 @@ pub fn inc(delta: u64) {
 /// let _build = tracking::task("build").entered();
 /// tracking::set_message("compiling 12 of 40 crates");
 /// ```
+#[inline]
 pub fn set_message(message: impl Into<String>) {
-    Task::current().set_message(message);
+    tracking_core::__private::set_message_current(message);
 }
 
 /// Returns a builder for a metric of the current task.
@@ -170,8 +171,9 @@ pub fn set_message(message: impl Into<String>) {
 /// tracking::metric("latency").unit("ms").lower_is_better().record(3.2);
 /// tracking::metric("throughput").unit("MB/s").attr("chunk", 4).record(118.0);
 /// ```
+#[inline]
 pub fn metric(name: impl Into<Cow<'static, str>>) -> MetricBuilder {
-    Task::current().metric(name)
+    tracking_core::__private::metric_current(name)
 }
 
 /// Returns a builder for an event of the current task.
@@ -179,8 +181,9 @@ pub fn metric(name: impl Into<Cow<'static, str>>) -> MetricBuilder {
 /// ```
 /// tracking::event("retry").attr("attempt", 2).attr("error", "timed out").record();
 /// ```
+#[inline]
 pub fn event(name: impl Into<Cow<'static, str>>) -> EventBuilder {
-    Task::current().event(name)
+    tracking_core::__private::event_current(name)
 }
 
 /// Returns a builder for something the current task produced. See [`OutputBuilder`].
@@ -191,6 +194,7 @@ pub fn event(name: impl Into<Cow<'static, str>>) -> EventBuilder {
 /// tracking::output("image", "registry.example.com/app:1.4").record();
 /// tracking::output("report", Path::new("out/report.html")).attr("format", "html").record();
 /// ```
+#[inline]
 pub fn output(name: impl Into<Cow<'static, str>>, value: impl ToValue) -> OutputBuilder {
-    Task::current().output(name, value)
+    tracking_core::__private::output_current(name, value)
 }

@@ -387,7 +387,7 @@ mod tests {
         let mut tree = Tree::default();
         tree.start(node(1), None, task_of(start));
         update_task(&mut tree, 1, message);
-        tree.output(Some(node(1)), "log", &Value::String("one\ntwo".to_owned()));
+        tree.output(Some(node(1)), "log", &Value::String("one\ntwo".into()));
 
         assert_eq!(
             lines(&tree, node(1), Mode::Live),
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn outputs_are_shown_by_name() {
         let mut tree = tree_of(&[(1, None, "build")]);
-        let binary = Value::String("target/release/app".to_owned());
+        let binary = Value::String("target/release/app".into());
         tree.output(Some(node(1)), "binary", &binary);
         for index in 0..3 {
             tree.output(Some(node(1)), "shard", &Value::U64(index));

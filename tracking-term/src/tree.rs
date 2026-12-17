@@ -457,7 +457,7 @@ mod tests {
     fn output_counts_the_outputs_of_a_name() {
         let mut tree = tree_of(&[(1, None)]);
         for _ in 0..3 {
-            tree.output(Some(node(1)), "shard", &Value::String("a".to_owned()));
+            tree.output(Some(node(1)), "shard", &Value::String("a".into()));
         }
 
         let outputs = &tree.get(node(1)).unwrap().outputs;
@@ -475,7 +475,7 @@ mod tests {
     fn output_of_a_task_that_is_not_in_the_tree_is_not_attached() {
         let mut tree = tree_of(&[(1, None)]);
 
-        assert!(!tree.output(None, "shard", &Value::String("a".to_owned())));
+        assert!(!tree.output(None, "shard", &Value::String("a".into())));
     }
 
     #[test]

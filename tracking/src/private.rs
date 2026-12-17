@@ -1,12 +1,19 @@
 //! Used by the code `#[instrument]` generates. Not part of the API.
 
+use pin_project_lite::pin_project;
 use std::any;
 use std::fmt::{Debug, Display};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tracking_core::{Task, TaskBuilder};
 
+pub use tracking_core::__private::{child_task, reserve_attrs};
+
 /// Calls `f`. Passing a closure here makes it `FnOnce`, so it can return references to
 /// what it captured.
+#[inline]
 pub fn call_once<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
@@ -63,23 +70,49 @@ impl<E> ByType for Reason<'_, E> {
     }
 }
 
-/// Cancels the task of an `async fn` if its future is dropped before it finishes.
-pub struct CancelOnDrop(Option<Task>);
-
-impl CancelOnDrop {
-    pub fn new(task: &Task) -> CancelOnDrop {
-        CancelOnDrop(Some(task.clone()))
+pin_project! {
+    /// Runs an instrumented `async fn`'s future inside `task`, cancelling `task` if the
+    /// future is dropped before completion and returning `(output, task)` on completion
+    /// without cloning the `Task` handle.
+    #[project = InstrumentFutureProj]
+    pub struct InstrumentFuture<F> {
+        #[pin]
+        future: F,
+        task: Option<Task>,
     }
 
-    pub fn finish(mut self) {
-        self.0 = None;
+    impl<F> PinnedDrop for InstrumentFuture<F> {
+        fn drop(this: Pin<&mut Self>) {
+            if let Some(task) = this.project().task.take() {
+                task.cancel();
+            }
+        }
     }
 }
 
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.cancel();
+/// Wraps an instrumented `async fn` future with `task`.
+#[inline]
+pub fn instrument_future<F: Future>(future: F, task: Task) -> InstrumentFuture<F> {
+    InstrumentFuture {
+        future,
+        task: Some(task),
+    }
+}
+
+impl<F: Future> Future for InstrumentFuture<F> {
+    type Output = (F::Output, Task);
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let task = this.task.as_ref().expect("polled after completion");
+        let _entered = task.enter();
+        match this.future.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(output) => {
+                drop(_entered);
+                Poll::Ready((output, this.task.take().unwrap()))
+            }
         }
     }
 }

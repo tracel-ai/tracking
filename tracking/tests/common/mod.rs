@@ -51,7 +51,7 @@ pub fn attrs(view: &TaskView) -> Vec<(String, Value)> {
 }
 
 pub fn string(value: &str) -> Value {
-    Value::String(value.to_owned())
+    Value::string(value)
 }
 
 pub fn progress(progress: Progress) -> (u64, Option<u64>) {

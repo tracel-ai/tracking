@@ -19,6 +19,16 @@
 /// ```
 #[macro_export]
 macro_rules! task {
+    (@count) => { 0usize };
+    (@count $key:ident = $value:expr $(, $($rest:tt)*)?) => {
+        1usize + $crate::task!(@count $($($rest)*)?)
+    };
+    (@count $key:literal = $value:expr $(, $($rest:tt)*)?) => {
+        1usize + $crate::task!(@count $($($rest)*)?)
+    };
+    (@count $key:ident $(, $($rest:tt)*)?) => {
+        1usize + $crate::task!(@count $($($rest)*)?)
+    };
     (@attrs $builder:expr;) => { $builder };
     (@attrs $builder:expr; $key:ident = $value:expr $(, $($rest:tt)*)?) => {
         $crate::task!(@attrs $builder.attr(::core::stringify!($key), &$value); $($($rest)*)?)
@@ -30,13 +40,14 @@ macro_rules! task {
         $crate::task!(@attrs $builder.attr(::core::stringify!($key), &$key); $($($rest)*)?)
     };
     ($name:expr, parent = $parent:expr $(,)?) => {
-        $crate::task($name).child_of(&$parent)
+        $crate::__private::child_task($name, &$parent)
     };
     ($name:expr, parent = $parent:expr, $($attrs:tt)+) => {{
-        let builder = $crate::task($name).child_of(&$parent);
+        let builder = $crate::__private::child_task($name, &$parent);
         if builder.is_disabled() {
             builder
         } else {
+            let builder = $crate::__private::reserve_attrs(builder, $crate::task!(@count $($attrs)+));
             $crate::task!(@attrs builder; $($attrs)+)
         }
     }};
@@ -48,6 +59,7 @@ macro_rules! task {
         if builder.is_disabled() {
             builder
         } else {
+            let builder = $crate::__private::reserve_attrs(builder, $crate::task!(@count $($attrs)+));
             $crate::task!(@attrs builder; $($attrs)+)
         }
     }};
@@ -68,9 +80,11 @@ macro_rules! task {
 macro_rules! attrs {
     (@key $key:ident) => { ::core::stringify!($key) };
     (@key $key:literal) => { $key };
+    (@count) => { 0usize };
+    (@count $head:tt $(, $tail:tt)*) => { 1usize + $crate::attrs!(@count $($tail),*) };
     ($($key:tt : $value:expr),* $(,)?) => {{
         #[allow(unused_mut)]
-        let mut attributes = $crate::Attributes::new();
+        let mut attributes = $crate::Attributes::with_capacity($crate::attrs!(@count $($key),*));
         $( attributes.insert($crate::attrs!(@key $key), &$value); )*
         attributes
     }};

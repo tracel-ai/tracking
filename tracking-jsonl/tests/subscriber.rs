@@ -104,10 +104,7 @@ fn non_finite_values() {
     assert!(ratios[0].is_nan());
     assert_eq!(ratios[1], f64::INFINITY);
     assert_eq!(task.outputs[0].value.to_string(), "[1, NaN]");
-    assert_eq!(
-        task.attributes.get("ratio"),
-        Some(&Value::String("NaN".to_owned()))
-    );
+    assert_eq!(task.attributes.get("ratio"), Some(&Value::string("NaN")));
     assert_eq!(report.skipped(), 0);
 }
 

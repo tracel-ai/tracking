@@ -226,7 +226,7 @@ fn ret_records_output() {
         .collect();
     assert_eq!(
         outputs,
-        [("archive".to_owned(), Value::String("app.tar.gz".to_owned()))]
+        [("archive".to_owned(), Value::string("app.tar.gz"))]
     );
 }
 

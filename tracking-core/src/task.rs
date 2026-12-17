@@ -1,19 +1,34 @@
 use crate::builder::{EventBuilder, MetricBuilder, OutputBuilder};
 use crate::process::{Origin, PARENT_ENV};
 use crate::record::{Outcome, Record, TaskEnd, TaskUpdate, TaskView};
-use crate::subscriber::Dispatch;
+use crate::subscriber::{self, Dispatch};
 use crate::{Attributes, ToValue};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Instant, SystemTime};
+
+/// Number of task ids reserved per thread to avoid atomic contention on `NEXT`.
+const ID_BLOCK: u64 = 256;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-thread range `[next, end)` of pre-allocated task ids.
+    static LOCAL_ID: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Tasks entered on this thread. The last one is current.
+    ///
+    /// Stores `Arc<State>` directly rather than `Task` so entering/leaving never bumps the
+    /// live `handles` counter (the `Entered` / `EnteredTask` guard keeps its `Task` alive).
+    static ENTERED: RefCell<Vec<Arc<State>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Identifies a task within its process.
 ///
@@ -23,9 +38,21 @@ use std::time::{Instant, SystemTime};
 pub struct TaskId(NonZeroU64);
 
 impl TaskId {
+    #[inline]
     fn next() -> TaskId {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = LOCAL_ID
+            .try_with(|range| {
+                let (next, end) = range.get();
+                if next < end {
+                    range.set((next + 1, end));
+                    next
+                } else {
+                    let start = NEXT_ID.fetch_add(ID_BLOCK, Ordering::Relaxed);
+                    range.set((start + 1, start.saturating_add(ID_BLOCK)));
+                    start
+                }
+            })
+            .unwrap_or_else(|_| NEXT_ID.fetch_add(1, Ordering::Relaxed));
         TaskId(NonZeroU64::new(id).expect("task id overflowed"))
     }
 
@@ -62,7 +89,23 @@ impl Progress {
     }
 }
 
-/// A task's data, shared by its handles and by the views subscribers keep.
+const ENDING_NONE: u8 = 0;
+const ENDING_CANCELLED: u8 = 1;
+const ENDING_FAILED: u8 = 2;
+const ENDING_PANICKED: u8 = 3;
+
+/// Rarely mutated task fields bundled under one mutex to keep `State` compact.
+struct Rare {
+    attributes: Attributes,
+    fail_reason: Option<String>,
+    message: Option<String>,
+}
+
+/// A task's data, shared by its `Task` handles and by the `TaskView`s subscribers keep.
+///
+/// Using a single `Arc<State>` with an explicit `handles` counter avoids a second heap
+/// allocation while still ending the task when its last `Task` handle drops (even while
+/// subscribers hold `TaskView`s).
 pub(crate) struct State {
     pub(crate) id: TaskId,
     pub(crate) parent: Option<TaskId>,
@@ -70,13 +113,14 @@ pub(crate) struct State {
     pub(crate) unit: Option<Cow<'static, str>>,
     pub(crate) started_at: SystemTime,
     pub(crate) started: Instant,
-    attributes: Mutex<Attributes>,
+    subscriber: Dispatch,
+    handles: AtomicUsize,
     done: AtomicU64,
-    /// Set rarely, so a lock keeps the total and whether it is known consistent.
-    total: Mutex<Option<u64>>,
+    total: AtomicU64,
+    has_total: AtomicBool,
     finished: AtomicBool,
-    ending: Mutex<Option<Ending>>,
-    message: Mutex<Option<String>>,
+    ending_kind: AtomicU8,
+    rare: Mutex<Rare>,
 }
 
 /// How a task was told to end, before its last handle was dropped.
@@ -91,9 +135,9 @@ impl Ending {
     /// A task ends in the most severe way it was told to.
     fn severity(&self) -> u8 {
         match self {
-            Ending::Cancelled => 1,
-            Ending::Failed(_) => 2,
-            Ending::Panicked => 3,
+            Ending::Cancelled => ENDING_CANCELLED,
+            Ending::Failed(_) => ENDING_FAILED,
+            Ending::Panicked => ENDING_PANICKED,
         }
     }
 }
@@ -105,7 +149,12 @@ impl State {
         attributes: Attributes,
         total: Option<u64>,
         unit: Option<Cow<'static, str>>,
+        subscriber: Dispatch,
     ) -> State {
+        let (total_val, has_total) = match total {
+            Some(total) => (total, true),
+            None => (0, false),
+        };
         State {
             id: TaskId::next(),
             parent,
@@ -113,77 +162,152 @@ impl State {
             unit,
             started_at: SystemTime::now(),
             started: Instant::now(),
-            attributes: Mutex::new(attributes),
+            subscriber,
+            handles: AtomicUsize::new(1),
             done: AtomicU64::new(0),
-            total: Mutex::new(total),
+            total: AtomicU64::new(total_val),
+            has_total: AtomicBool::new(has_total),
             finished: AtomicBool::new(false),
-            ending: Mutex::new(None),
-            message: Mutex::new(None),
+            ending_kind: AtomicU8::new(ENDING_NONE),
+            rare: Mutex::new(Rare {
+                attributes,
+                fail_reason: None,
+                message: None,
+            }),
         }
     }
 
+    #[inline]
     pub(crate) fn progress(&self) -> Progress {
-        Progress {
-            done: self.done.load(Ordering::Relaxed),
-            total: *lock(&self.total),
+        let done = self.done.load(Ordering::Relaxed);
+        let total = if self.has_total.load(Ordering::Acquire) {
+            Some(self.total.load(Ordering::Relaxed))
+        } else {
+            None
+        };
+        Progress { done, total }
+    }
+
+    #[inline]
+    pub(crate) fn set_total(&self, total: Option<u64>) {
+        match total {
+            Some(value) => {
+                self.total.store(value, Ordering::Relaxed);
+                self.has_total.store(true, Ordering::Release);
+            }
+            None => {
+                self.has_total.store(false, Ordering::Release);
+            }
         }
     }
 
+    #[inline]
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
 
     pub(crate) fn message(&self) -> Option<String> {
-        lock(&self.message).clone()
+        lock(&self.rare).message.clone()
+    }
+
+    pub(crate) fn with_message<R>(&self, f: impl FnOnce(Option<&str>) -> R) -> R {
+        f(lock(&self.rare).message.as_deref())
     }
 
     pub(crate) fn attributes(&self) -> Attributes {
-        lock(&self.attributes).clone()
+        lock(&self.rare).attributes.clone()
+    }
+
+    pub(crate) fn with_attributes<R>(&self, f: impl FnOnce(&Attributes) -> R) -> R {
+        f(&lock(&self.rare).attributes)
+    }
+
+    fn finish(&self) {
+        let outcome = match self.ending_kind.load(Ordering::Acquire) {
+            ENDING_NONE if thread::panicking() => Outcome::Panicked,
+            ENDING_NONE => Outcome::Succeeded,
+            ENDING_CANCELLED => Outcome::Cancelled,
+            ENDING_FAILED => {
+                let reason = lock(&self.rare).fail_reason.take().unwrap_or_default();
+                Outcome::Failed { reason }
+            }
+            _ => Outcome::Panicked,
+        };
+        self.finished.store(true, Ordering::Release);
+        let duration = self.started.elapsed();
+        self.subscriber.emit(&Record::TaskEnd(TaskEnd {
+            task: self.id,
+            outcome,
+            time: self.started_at + duration,
+            duration,
+        }));
+        if self.subscriber.is_scoped() {
+            subscriber::dec_scoped_task();
+        }
     }
 }
 
+#[inline]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Shared by all clones of a `Task`. Dropping it ends the task.
-struct Inner {
-    state: Arc<State>,
-    subscriber: Dispatch,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        let ending = lock(&self.state.ending).take();
-        let outcome = match ending {
-            Some(Ending::Failed(reason)) => Outcome::Failed { reason },
-            Some(Ending::Cancelled) => Outcome::Cancelled,
-            Some(Ending::Panicked) => Outcome::Panicked,
-            None if thread::panicking() => Outcome::Panicked,
-            None => Outcome::Succeeded,
-        };
-        self.state.finished.store(true, Ordering::Release);
-        self.subscriber.emit(&Record::TaskEnd(TaskEnd {
-            task: self.state.id,
-            outcome,
-            time: SystemTime::now(),
-            duration: self.state.started.elapsed(),
-        }));
+/// Calls `f` with a reference to the current task's state on this thread, without cloning.
+#[inline]
+pub(crate) fn with_current_state<R>(f: impl FnOnce(Option<&State>) -> R) -> R {
+    if !subscriber::has_active() {
+        return f(None);
+    }
+    let mut f = Some(f);
+    match ENTERED.try_with(|entered| (f.take().unwrap())(entered.borrow().last().map(Arc::as_ref)))
+    {
+        Ok(result) => result,
+        Err(_) => (f.take().unwrap())(None),
     }
 }
 
-thread_local! {
-    /// Tasks entered on this thread. The last one is current.
-    static ENTERED: RefCell<Vec<Task>> = const { RefCell::new(Vec::new()) };
-}
-
 /// Adds `delta` to the steps of the current task, without cloning its handle.
+#[inline]
 pub fn inc_current(delta: u64) {
+    if !subscriber::has_active() {
+        return;
+    }
     let _ = ENTERED.try_with(|entered| {
-        if let Some(task) = entered.borrow().last() {
-            task.inc(delta);
+        if let Some(state) = entered.borrow().last() {
+            state.done.fetch_add(delta, Ordering::Relaxed);
         }
     });
+}
+
+/// Sets the message of the current task, without cloning its handle.
+pub fn set_message_current(message: impl Into<String>) {
+    if !subscriber::has_active() {
+        return;
+    }
+    let _ = ENTERED.try_with(|entered| {
+        if let Some(state) = entered.borrow().last() {
+            let message: String = message.into();
+            lock(&state.rare).message = (!message.is_empty()).then_some(message);
+        }
+    });
+}
+
+/// Returns a metric builder for the current task, without cloning its handle.
+#[inline]
+pub fn metric_current(name: impl Into<Cow<'static, str>>) -> MetricBuilder {
+    MetricBuilder::new_current(name)
+}
+
+/// Returns an event builder for the current task, without cloning its handle.
+#[inline]
+pub fn event_current(name: impl Into<Cow<'static, str>>) -> EventBuilder {
+    EventBuilder::new_current(name)
+}
+
+/// Returns an output builder for the current task, without cloning its handle.
+#[inline]
+pub fn output_current(name: impl Into<Cow<'static, str>>, value: impl ToValue) -> OutputBuilder {
+    OutputBuilder::new_current(name, value)
 }
 
 /// A handle to a task.
@@ -193,42 +317,87 @@ pub fn inc_current(delta: u64) {
 ///
 /// If no subscriber was installed when the task started, the task is disabled and its
 /// methods do nothing.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Task {
-    inner: Option<Arc<Inner>>,
+    state: Option<Arc<State>>,
+}
+
+impl Clone for Task {
+    #[inline]
+    fn clone(&self) -> Task {
+        match &self.state {
+            Some(state) => {
+                state.handles.fetch_add(1, Ordering::Relaxed);
+                Task {
+                    state: Some(Arc::clone(state)),
+                }
+            }
+            None => Task { state: None },
+        }
+    }
+}
+
+impl Drop for Task {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(state) = &self.state {
+            if state.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+                state.finish();
+            }
+        }
+    }
 }
 
 impl Task {
-    pub(crate) fn open(state: State, subscriber: Dispatch) -> Task {
+    pub(crate) fn open(state: State) -> Task {
+        let is_scoped = state.subscriber.is_scoped();
         let state = Arc::new(state);
-        subscriber.emit(&Record::TaskStart(TaskView::new(Arc::clone(&state))));
-        Task {
-            inner: Some(Arc::new(Inner { state, subscriber })),
+        state
+            .subscriber
+            .emit(&Record::TaskStart(TaskView::new(Arc::clone(&state))));
+        if is_scoped {
+            subscriber::inc_scoped_task();
         }
+        Task { state: Some(state) }
     }
 
     /// Returns a disabled task.
+    #[inline]
     pub fn none() -> Task {
-        Task::default()
+        Task { state: None }
     }
 
     /// Returns the current task on this thread, or a disabled task if there is none.
+    #[inline]
     pub fn current() -> Task {
-        let current = ENTERED.try_with(|entered| entered.borrow().last().cloned());
+        if !subscriber::has_active() {
+            return Task::none();
+        }
+        let current = ENTERED.try_with(|entered| {
+            entered.borrow().last().map(|state| {
+                state.handles.fetch_add(1, Ordering::Relaxed);
+                Task {
+                    state: Some(Arc::clone(state)),
+                }
+            })
+        });
         current.ok().flatten().unwrap_or_default()
     }
 
     /// Returns `true` if the task is disabled.
+    #[inline]
     pub fn is_disabled(&self) -> bool {
-        self.inner.is_none()
+        self.state.is_none()
     }
 
     /// Returns the task's id, or `None` if it is disabled.
+    #[inline]
     pub fn id(&self) -> Option<TaskId> {
-        self.inner.as_ref().map(|inner| inner.state.id)
+        self.state.as_ref().map(|state| state.id)
     }
 
     /// Makes this the current task on this thread until the guard is dropped.
+    #[inline]
     pub fn enter(&self) -> Entered<'_> {
         push(self);
         Entered {
@@ -238,6 +407,7 @@ impl Task {
     }
 
     /// Like [`enter`](Task::enter), but takes ownership of the task.
+    #[inline]
     pub fn entered(self) -> EnteredTask {
         push(&self);
         EnteredTask {
@@ -247,36 +417,41 @@ impl Task {
     }
 
     /// Calls `f` with this as the current task.
+    #[inline]
     pub fn in_scope<T>(&self, f: impl FnOnce() -> T) -> T {
         let _entered = self.enter();
         f()
     }
 
     /// Adds `delta` to the number of steps done. It is a single atomic add.
+    #[inline]
     pub fn inc(&self, delta: u64) {
-        if let Some(inner) = &self.inner {
-            inner.state.done.fetch_add(delta, Ordering::Relaxed);
+        if let Some(state) = &self.state {
+            state.done.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
     /// Sets the number of steps done.
+    #[inline]
     pub fn set_done(&self, done: u64) {
-        if let Some(inner) = &self.inner {
-            inner.state.done.store(done, Ordering::Relaxed);
+        if let Some(state) = &self.state {
+            state.done.store(done, Ordering::Relaxed);
         }
     }
 
     /// Sets the total number of steps, or `None` if it isn't known.
+    #[inline]
     pub fn set_total(&self, total: Option<u64>) {
-        if let Some(inner) = &self.inner {
-            *lock(&inner.state.total) = total;
+        if let Some(state) = &self.state {
+            state.set_total(total);
         }
     }
 
     /// Returns the task's progress.
+    #[inline]
     pub fn progress(&self) -> Progress {
-        match &self.inner {
-            Some(inner) => inner.state.progress(),
+        match &self.state {
+            Some(state) => state.progress(),
             None => Progress::default(),
         }
     }
@@ -287,9 +462,9 @@ impl Task {
     /// It takes a lock and allocates, so call it when the step changes rather than for
     /// every item of a hot loop.
     pub fn set_message(&self, message: impl Into<String>) {
-        if let Some(inner) = &self.inner {
+        if let Some(state) = &self.state {
             let message: String = message.into();
-            *lock(&inner.state.message) = (!message.is_empty()).then_some(message);
+            lock(&state.rare).message = (!message.is_empty()).then_some(message);
         }
     }
 
@@ -299,15 +474,16 @@ impl Task {
     /// it was scheduled on. What the task produced is an [`output`](Task::output) instead.
     /// Subscribers receive a [`Record::TaskUpdate`].
     pub fn set_attr(&self, name: impl Into<Cow<'static, str>>, value: impl ToValue) {
-        let Some(inner) = &self.inner else {
+        let Some(state) = &self.state else {
             return;
         };
         let (name, value) = (name.into(), value.to_value());
-        lock(&inner.state.attributes).set(name.clone(), value.clone());
-        let mut attributes = Attributes::new();
-        attributes.set(name, value);
-        inner.subscriber.emit(&Record::TaskUpdate(TaskUpdate {
-            task: inner.state.id,
+        lock(&state.rare)
+            .attributes
+            .set(name.clone(), value.clone());
+        let attributes = Attributes::from_one(name, value);
+        state.subscriber.emit(&Record::TaskUpdate(TaskUpdate {
+            task: state.id,
             attributes,
             time: SystemTime::now(),
         }));
@@ -320,8 +496,9 @@ impl Task {
     /// task.metric("latency").unit("ms").lower_is_better().record(3.2);
     /// task.metric("rows").attr("file", "users.csv").record(1200.0);
     /// ```
+    #[inline]
     pub fn metric(&self, name: impl Into<Cow<'static, str>>) -> MetricBuilder {
-        MetricBuilder::new(self, name.into())
+        MetricBuilder::new(self, name)
     }
 
     /// Returns a builder for an event of this task.
@@ -330,8 +507,9 @@ impl Task {
     /// # let task = tracking_core::Task::none();
     /// task.event("retry").attr("attempt", 2).record();
     /// ```
+    #[inline]
     pub fn event(&self, name: impl Into<Cow<'static, str>>) -> EventBuilder {
-        EventBuilder::new(self, name.into())
+        EventBuilder::new(self, name)
     }
 
     /// Returns a builder for something this task produced. The value is only converted if
@@ -341,8 +519,9 @@ impl Task {
     /// # let task = tracking_core::Task::none();
     /// task.output("image", "registry.example.com/app:1.4").record();
     /// ```
+    #[inline]
     pub fn output(&self, name: impl Into<Cow<'static, str>>, value: impl ToValue) -> OutputBuilder {
-        OutputBuilder::new(self, name.into(), value)
+        OutputBuilder::new(self, name, value)
     }
 
     /// Marks the task as failed. It still ends when the last handle is dropped.
@@ -350,7 +529,13 @@ impl Task {
     /// The first reason is kept if `fail` is called again. A failure replaces a
     /// cancellation, but not a panic.
     pub fn fail(&self, reason: impl Into<String>) {
-        self.set_ending(Ending::Failed(reason.into()));
+        if let Some(state) = &self.state {
+            // Fast check before allocating reason if already failed or panicked.
+            if state.ending_kind.load(Ordering::Acquire) >= ENDING_FAILED {
+                return;
+            }
+            self.set_ending(Ending::Failed(reason.into()));
+        }
     }
 
     /// Marks the task as cancelled: it stopped before it finished, without failing. It
@@ -358,15 +543,25 @@ impl Task {
     ///
     /// It doesn't replace a failure or a panic.
     pub fn cancel(&self) {
-        self.set_ending(Ending::Cancelled);
+        if let Some(state) = &self.state {
+            if state.ending_kind.load(Ordering::Acquire) >= ENDING_CANCELLED {
+                return;
+            }
+            self.set_ending(Ending::Cancelled);
+        }
     }
 
     fn set_ending(&self, ending: Ending) {
-        if let Some(inner) = &self.inner {
-            let mut slot = lock(&inner.state.ending);
-            let current = slot.as_ref().map_or(0, Ending::severity);
-            if ending.severity() > current {
-                *slot = Some(ending);
+        if let Some(state) = &self.state {
+            let severity = ending.severity();
+            let mut rare = lock(&state.rare);
+            let current = state.ending_kind.load(Ordering::Relaxed);
+            if severity > current {
+                match ending {
+                    Ending::Failed(reason) => rare.fail_reason = Some(reason),
+                    Ending::Cancelled | Ending::Panicked => rare.fail_reason = None,
+                }
+                state.ending_kind.store(severity, Ordering::Release);
             }
         }
     }
@@ -403,27 +598,41 @@ impl Task {
         }
     }
 
+    #[inline]
+    pub(crate) fn state(&self) -> Option<&State> {
+        self.state.as_deref()
+    }
+
+    #[inline]
     pub(crate) fn dispatch(&self) -> Option<Dispatch> {
-        self.inner.as_ref().map(|inner| inner.subscriber.clone())
+        self.state.as_ref().map(|state| state.subscriber.clone())
+    }
+}
+
+impl State {
+    #[inline]
+    pub(crate) fn dispatch(&self) -> Dispatch {
+        self.subscriber.clone()
     }
 }
 
 impl fmt::Debug for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.inner {
-            Some(inner) => f
+        match &self.state {
+            Some(state) => f
                 .debug_struct("Task")
-                .field("id", &inner.state.id)
-                .field("name", &inner.state.name)
+                .field("id", &state.id)
+                .field("name", &state.name)
                 .finish_non_exhaustive(),
             None => f.write_str("Task(disabled)"),
         }
     }
 }
 
+#[inline]
 fn push(task: &Task) {
-    if !task.is_disabled() {
-        let _ = ENTERED.try_with(|entered| entered.borrow_mut().push(task.clone()));
+    if let Some(state) = &task.state {
+        let _ = ENTERED.try_with(|entered| entered.borrow_mut().push(Arc::clone(state)));
     }
 }
 
@@ -431,20 +640,25 @@ fn push(task: &Task) {
 ///
 /// A task left while the thread panics is marked as panicked, so it ends that way even if
 /// its last handle is dropped later, as when a runtime catches the panic of a future.
+#[inline]
 fn leave(task: &Task) {
+    let Some(state) = &task.state else {
+        return;
+    };
+    let id = state.id;
     if thread::panicking() {
         task.set_ending(Ending::Panicked);
     }
-    let Some(id) = task.id() else {
-        return;
-    };
-    let removed = ENTERED.try_with(|entered| {
+    let _ = ENTERED.try_with(|entered| {
         let mut entered = entered.borrow_mut();
-        let index = entered.iter().rposition(|task| task.id() == Some(id))?;
-        Some(entered.remove(index))
+        if entered.last().is_some_and(|top| top.id == id) {
+            entered.pop();
+            return;
+        }
+        if let Some(index) = entered.iter().rposition(|entry| entry.id == id) {
+            entered.remove(index);
+        }
     });
-    // Drop it after the borrow ends: if it was the last handle, the subscriber is called.
-    drop(removed);
 }
 
 /// Guard returned by [`Task::enter`].
@@ -456,6 +670,7 @@ pub struct Entered<'a> {
 }
 
 impl Drop for Entered<'_> {
+    #[inline]
     fn drop(&mut self) {
         leave(self.task);
     }
@@ -484,12 +699,14 @@ impl EnteredTask {
 impl Deref for EnteredTask {
     type Target = Task;
 
+    #[inline]
     fn deref(&self) -> &Task {
         &self.task
     }
 }
 
 impl Drop for EnteredTask {
+    #[inline]
     fn drop(&mut self) {
         leave(&self.task);
     }
