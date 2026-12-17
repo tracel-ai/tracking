@@ -49,11 +49,13 @@
 
 pub mod format;
 mod json;
+mod processes;
 mod render;
 mod report;
 mod subscriber;
 mod writer;
 
+pub use processes::{Processes, Read};
 pub use report::{Report, TaskRecord};
 pub use subscriber::{JsonlBuilder, JsonlSubscriber, WriterGuard};
 

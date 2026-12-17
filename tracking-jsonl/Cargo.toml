@@ -16,7 +16,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tracking.workspace = true
-tracking-term.workspace = true
+# Without a version, so publishing strips it: tracking-term depends on this crate.
+tracking-term = { path = "../tracking-term" }
 
 [lints]
 workspace = true

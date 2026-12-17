@@ -1,6 +1,7 @@
 use crate::format::{
-    EventLine, Line, MetricLine, OutputLine, TaskEndLine, TaskStartLine, TaskUpdateLine, VERSION,
+    EventLine, Line, MetricLine, OutputLine, TaskEndLine, TaskStartLine, TaskUpdateLine,
 };
+use crate::processes::{Processes, Read};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::File;
@@ -44,10 +45,7 @@ pub struct Report {
     roots: Vec<String>,
     loose: Loose,
     skipped: usize,
-    /// Maps each process's origin to its parent task.
-    processes: HashMap<String, Option<String>>,
-    /// Origins of processes that write a newer version of the format.
-    newer: HashSet<String>,
+    processes: Processes,
     /// Maps a parent that hasn't started yet to the tasks waiting for it, in start order.
     waiting: HashMap<String, Vec<String>>,
 }
@@ -165,19 +163,10 @@ impl Report {
     /// the format, is skipped and counted in [`Report::skipped`]. A blank line is ignored.
     /// Pass only whole lines: the last line of a file being written may not be finished yet.
     pub fn push(&mut self, text: &str) {
-        if text.trim().is_empty() {
-            return;
-        }
-        match text.parse() {
-            Ok(line) => self.add(line),
-            Err(_) => {
-                self.skipped += 1;
-                // A newer version may change a process line so it no longer parses, but
-                // its later lines must still be skipped.
-                if let Some(origin) = newer_process(text) {
-                    self.newer.insert(origin);
-                }
-            }
+        match self.processes.read(text) {
+            Read::Line(line) => self.add(line),
+            Read::Skipped => self.skipped += 1,
+            _ => {}
         }
     }
 
@@ -247,26 +236,7 @@ impl FromStr for Report {
 
 impl Report {
     fn add(&mut self, line: Line) {
-        let written_by = match &line {
-            Line::TaskStart(start) => Some(origin(&start.task)),
-            Line::TaskUpdate(update) => Some(origin(&update.task)),
-            Line::TaskEnd(end) => Some(origin(&end.task)),
-            Line::Metric(metric) => loose_origin(&metric.task, &metric.origin),
-            Line::Event(event) => loose_origin(&event.task, &event.origin),
-            Line::Output(output) => loose_origin(&output.task, &output.origin),
-            _ => None,
-        };
-        if written_by.is_some_and(|written_by| self.newer.contains(written_by)) {
-            self.skipped += 1;
-            return;
-        }
         match line {
-            Line::Process(process) if process.version > VERSION => {
-                self.newer.insert(process.origin);
-            }
-            Line::Process(process) => {
-                self.processes.insert(process.origin, process.parent);
-            }
             Line::TaskStart(start) => self.start(start),
             Line::TaskUpdate(update) => {
                 if let Some(task) = self.task_mut(&update.task) {
@@ -300,10 +270,7 @@ impl Report {
         if self.index.contains_key(&start.task) {
             return;
         }
-        let parent = match &start.parent {
-            Some(parent) => Some(parent.clone()),
-            None => self.processes.get(origin(&start.task)).cloned().flatten(),
-        };
+        let parent = self.processes.parent_of(&start);
         let id = start.task.clone();
         self.index.insert(id.clone(), self.tasks.len());
         self.tasks.push(TaskRecord::new(start));
@@ -354,30 +321,4 @@ impl Report {
     fn attached_to(&mut self, task: Option<&str>) -> Option<&mut TaskRecord> {
         self.task_mut(task?)
     }
-}
-
-/// The origin of a metric, event or output line: from its task, or its own when it has
-/// none.
-fn loose_origin<'a>(task: &'a Option<String>, own: &'a Option<String>) -> Option<&'a str> {
-    match task {
-        Some(task) => Some(origin(task)),
-        None => own.as_deref(),
-    }
-}
-
-/// The origin of a process line that is newer than this reader, read leniently.
-fn newer_process(text: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        r#type: String,
-        version: u32,
-        origin: String,
-    }
-    let header: Header = serde_json::from_str(text).ok()?;
-    (header.r#type == "process" && header.version > VERSION).then_some(header.origin)
-}
-
-/// The origin of a global task id: everything before the first `.`.
-fn origin(task: &str) -> &str {
-    task.split_once('.').map_or(task, |(origin, _)| origin)
 }

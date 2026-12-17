@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 tracking-core.workspace = true
+tracking-jsonl.workspace = true
 
 [dev-dependencies]
 tracking.workspace = true

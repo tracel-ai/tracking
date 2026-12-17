@@ -1,8 +1,10 @@
-use crate::tree::{KEPT_EACH_END, Node, Tree};
+use crate::end::Ended;
+use crate::reading::Reading;
+use crate::tree::{KEPT_EACH_END, Node, NodeId, Tree};
 use std::fmt::Write as _;
 use std::time::Duration;
-use tracking_core::record::{Better, Metric, Outcome, Output};
-use tracking_core::{Attributes, Progress, TaskId, Value};
+use tracking_core::record::Better;
+use tracking_core::{Attributes, Progress, Value};
 
 /// Finished tasks with more children than this show only the first and last few.
 const FOLD_ABOVE: usize = 8;
@@ -12,34 +14,34 @@ const BAR_CELLS: usize = 20;
 
 /// `Live` is redrawn while tasks run; `Final` is printed once when a root ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Mode {
     Live,
     Final,
 }
 
 enum Entry {
-    Task(TaskId),
+    Task(NodeId),
     LeftOut(String),
 }
 
 /// Returns one line per task in the tree under `root`.
-pub(crate) fn tree(tree: &Tree, root: TaskId, mode: Mode) -> Vec<String> {
+pub fn tree(tree: &Tree, root: NodeId, mode: Mode) -> Vec<String> {
     let mut lines = Vec::new();
     task(&mut lines, tree, root, mode, "", "");
     lines
 }
 
 /// A metric recorded with no current task.
-pub(crate) fn loose_metric(metric: &Metric) -> String {
+pub fn loose_metric(metric: &Reading) -> String {
     one_line(&format!("= {}", metric_text(metric)))
 }
 
 /// An output recorded with no current task.
-pub(crate) fn loose_output(output: &Output) -> String {
-    one_line(&format!("→ {}={}", output.name(), short(output.value())))
+pub fn loose_output(name: &str, value: &Value) -> String {
+    one_line(&format!("→ {name}={}", short(value)))
 }
 
-fn task(lines: &mut Vec<String>, tree: &Tree, id: TaskId, mode: Mode, branch: &str, indent: &str) {
+fn task(lines: &mut Vec<String>, tree: &Tree, id: NodeId, mode: Mode, branch: &str, indent: &str) {
     let Some(node) = tree.get(id) else {
         return;
     };
@@ -69,7 +71,7 @@ fn task(lines: &mut Vec<String>, tree: &Tree, id: TaskId, mode: Mode, branch: &s
 /// Open children and the last finished ones, after a count of the hidden ones. A child
 /// that ended with tasks still running under it counts as open.
 fn live_entries(tree: &Tree, node: &Node) -> Vec<Entry> {
-    let is_finished = |task: TaskId| tree.is_done(task);
+    let is_finished = |task: NodeId| tree.is_done(task);
     let finished = node
         .children
         .iter()
@@ -114,14 +116,14 @@ fn final_entries(node: &Node) -> Vec<Entry> {
 
 /// `file name=users.csv  ✓ 1.20s  ████████░░░░ 40/40  rows=1200  1 event  → table=users`
 fn label(node: &Node) -> String {
-    let view = &node.view;
-    let mut label = view.name().to_owned();
-    label.push_str(&attributes(&view.attributes()));
+    let task = &node.task;
+    let mut label = task.name().to_owned();
+    label.push_str(&attributes(&task.attributes()));
     let _ = write!(label, "  {}", status(node));
-    if let Some(progress) = progress(view.progress(), view.unit()) {
+    if let Some(progress) = progress(task.progress(), task.unit()) {
         let _ = write!(label, "  {progress}");
     }
-    if let Some(message) = view.message() {
+    if let Some(message) = task.message() {
         let _ = write!(label, "  · {message}");
     }
     for metric in &node.metrics {
@@ -162,15 +164,16 @@ fn short(value: &Value) -> String {
 
 fn status(node: &Node) -> String {
     let Some(end) = &node.end else {
-        return format!("… {}", duration(node.view.elapsed()));
+        return format!("… {}", duration(node.task.elapsed()));
     };
     let took = duration(end.took);
     match &end.outcome {
-        Outcome::Succeeded => format!("✓ {took}"),
-        Outcome::Failed { reason } => format!("✗ {took} ({reason})"),
-        Outcome::Panicked => format!("✗ {took} (panicked)"),
-        Outcome::Cancelled => format!("⊘ {took} (cancelled)"),
-        _ => format!("? {took}"),
+        Ended::Succeeded => format!("✓ {took}"),
+        Ended::Failed(reason) => format!("✗ {took} ({reason})"),
+        Ended::Panicked => format!("✗ {took} (panicked)"),
+        Ended::Cancelled => format!("⊘ {took} (cancelled)"),
+        Ended::Unfinished => format!("… {took} (unfinished)"),
+        Ended::Unknown => format!("? {took}"),
     }
 }
 
@@ -219,12 +222,12 @@ fn duration(duration: Duration) -> String {
 }
 
 /// `latency=3.2 ms ↓`
-fn metric_text(metric: &Metric) -> String {
-    let mut text = format!("{}={}", metric.name(), number(metric.value()));
-    if let Some(unit) = metric.unit() {
+fn metric_text(metric: &Reading) -> String {
+    let mut text = format!("{}={}", metric.name, number(metric.value));
+    if let Some(unit) = &metric.unit {
         let _ = write!(text, " {unit}");
     }
-    match metric.better() {
+    match metric.better {
         Some(Better::Higher) => text.push_str(" ↑"),
         Some(Better::Lower) => text.push_str(" ↓"),
         None => {}
@@ -264,160 +267,209 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Mode, number};
+    use crate::end::{End, Ended};
+    use crate::reading::Reading;
+    use crate::testing::{finished, lines, node, remote, task_of, tree_of, update, update_task};
     use crate::tree::Tree;
-    use tracking::record::Record;
-    use tracking::subscriber::Capture;
+    use std::time::Duration;
+    use tracking_core::Value;
+    use tracking_core::record::Better;
 
-    fn tree_of(capture: &Capture) -> Tree {
-        let mut tree = Tree::default();
-        for record in capture.records() {
-            match record {
-                Record::TaskStart(view) => tree.start(&view),
-                Record::TaskEnd(end) => {
-                    tree.end(&end);
-                }
-                Record::Metric(metric) => {
-                    tree.metric(&metric);
-                }
-                Record::Output(output) => {
-                    tree.output(&output);
-                }
-                _ => {}
-            }
+    fn reading(name: &str, value: f64, better: Option<Better>) -> Reading {
+        Reading {
+            name: name.to_owned(),
+            value,
+            unit: None,
+            better,
         }
-        tree
+    }
+
+    fn end_all(tree: &mut Tree, tasks: impl IntoIterator<Item = u64>) {
+        for task in tasks {
+            tree.end(node(task), finished());
+        }
     }
 
     #[test]
-    fn live_tree_hides_older_finished_children() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let upload = tracking::task("upload").total(10).entered();
-            upload.inc(4);
-            for index in 0..4u64 {
-                tracking::task!("shard", index).start();
-            }
-            let _open = tracking::task!("shard", index = 4u64).entered();
-            let root = upload.id().unwrap();
-            super::tree(&tree_of(&capture), root, Mode::Live)
-        });
-        assert_eq!(lines.len(), 5, "{lines:#?}");
-        assert!(lines[0].starts_with("upload  … "), "{}", lines[0]);
-        assert!(
-            lines[0].ends_with("████████░░░░░░░░░░░░ 4/10"),
-            "{}",
-            lines[0]
-        );
-        assert_eq!(lines[1], "├─ ✓ 2 done");
-        assert!(lines[2].starts_with("├─ shard index=2  ✓ "), "{}", lines[2]);
-        assert!(lines[4].starts_with("└─ shard index=4  … "), "{}", lines[4]);
-    }
+    fn the_live_tree_hides_older_finished_children() {
+        let mut tree = tree_of(&[
+            (1, None, "upload"),
+            (2, Some(1), "shard-0"),
+            (3, Some(1), "shard-1"),
+            (4, Some(1), "shard-2"),
+            (5, Some(1), "shard-3"),
+            (6, Some(1), "shard-4"),
+        ]);
+        update_task(&mut tree, 1, &update("x.1", 4, 10));
+        end_all(&mut tree, 2..=5);
 
-    #[test]
-    fn ended_child_with_running_task_stays_shown() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let root = tracking::task("root").start();
-            let first = tracking::task("first").child_of(&root).start();
-            let _running = tracking::task("running").child_of(&first).start();
-            drop(first);
-            for name in ["second", "third"] {
-                tracking::task(name).child_of(&root).start();
-            }
-            super::tree(&tree_of(&capture), root.id().unwrap(), Mode::Live)
-        });
-        assert_eq!(lines.len(), 5, "{lines:#?}");
-        assert!(lines[1].starts_with("├─ first  ✓ "), "{}", lines[1]);
-        assert!(lines[2].starts_with("│  └─ running  … "), "{}", lines[2]);
-    }
-
-    #[test]
-    fn many_finished_children_are_counted() {
-        let capture = Capture::new();
-        let (lines, kept) = tracking::with_subscriber(capture.clone(), || {
-            let job = tracking::task("job").start();
-            for index in 0..20u64 {
-                tracking::task!("shard", parent = job, index).start();
-            }
-            let root = job.id().unwrap();
-            let tree = tree_of(&capture);
-            let kept = tree.get(root).unwrap().children.len();
-            (super::tree(&tree, root, Mode::Final), kept)
-        });
-        assert_eq!(kept, 6);
-        assert_eq!(lines.len(), 8, "{lines:#?}");
-        assert!(lines[3].starts_with("├─ shard index=2  ✓ "), "{}", lines[3]);
-        assert_eq!(lines[4], "├─ … 14 more");
-        assert!(
-            lines[7].starts_with("└─ shard index=19  ✓ "),
-            "{}",
-            lines[7]
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            [
+                "upload  … T  ████████░░░░░░░░░░░░ 4/10",
+                "├─ ✓ 2 done",
+                "├─ shard-2  ✓ T",
+                "├─ shard-3  ✓ T",
+                "└─ shard-4  … T",
+            ]
         );
     }
 
     #[test]
-    fn last_value_of_each_metric() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let download = tracking::task("download").entered();
-            for chunk in 1..=3 {
-                tracking::metric("speed")
-                    .unit("MB/s")
-                    .record(chunk as f64 * 10.0);
-            }
-            tracking::metric("retries").lower_is_better().record(1.0);
-            super::tree(&tree_of(&capture), download.id().unwrap(), Mode::Live)
-        });
-        assert!(
-            lines[0].ends_with("speed=30 MB/s  retries=1 ↓"),
-            "{}",
-            lines[0]
+    fn an_ended_child_with_a_running_task_stays_shown() {
+        let mut tree = tree_of(&[
+            (1, None, "root"),
+            (2, Some(1), "first"),
+            (3, Some(2), "running"),
+            (4, Some(1), "second"),
+            (5, Some(1), "third"),
+        ]);
+        end_all(&mut tree, [2, 4, 5]);
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            [
+                "root  … T",
+                "├─ first  ✓ T",
+                "│  └─ running  … T",
+                "├─ second  ✓ T",
+                "└─ third  ✓ T",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_final_tree_counts_the_children_it_leaves_out() {
+        let mut tree = tree_of(&[(1, None, "job")]);
+        for index in 0..20 {
+            tree.start(
+                node(2 + index),
+                Some(node(1)),
+                remote(&format!("shard-{index}")),
+            );
+        }
+        end_all(&mut tree, 2..22);
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Final),
+            [
+                "job  … T",
+                "├─ shard-0  ✓ T",
+                "├─ shard-1  ✓ T",
+                "├─ shard-2  ✓ T",
+                "├─ … 14 more",
+                "├─ shard-17  ✓ T",
+                "├─ shard-18  ✓ T",
+                "└─ shard-19  ✓ T",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_metric_shows_its_last_value() {
+        let mut tree = tree_of(&[(1, None, "download")]);
+        for value in [10.0, 20.0, 30.0] {
+            let _ = tree.metric(Some(node(1)), reading("speed", value, None));
+        }
+        let _ = tree.metric(Some(node(1)), reading("retries", 1.0, Some(Better::Lower)));
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["download  … T  speed=30  retries=1 ↓"]
         );
     }
 
     #[test]
     fn text_stays_on_one_line() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let task = tracking::task("run").attr("cmd", "a\tb").entered();
-            task.set_message("first\r\nsecond");
-            tracking::output("log", "one\ntwo").record();
-            super::tree(&tree_of(&capture), task.id().unwrap(), Mode::Live)
-        });
-        assert_eq!(lines.len(), 1, "{lines:#?}");
-        assert!(lines[0].starts_with("run cmd=a b  … "), "{}", lines[0]);
-        assert!(
-            lines[0].ends_with("· first⏎second  → log=one⏎two"),
-            "{}",
-            lines[0]
+        let start = r#"{"type":"task_start","task":"x.1","name":"run","attributes":{"cmd":"a\tb"},"time":0}"#;
+        let message =
+            r#"{"type":"task_update","task":"x.1","done":0,"message":"first\r\nsecond","time":0}"#;
+        let mut tree = Tree::default();
+        tree.start(node(1), None, task_of(start));
+        update_task(&mut tree, 1, message);
+        tree.output(Some(node(1)), "log", &Value::String("one\ntwo".to_owned()));
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["run cmd=a b  … T  · first⏎second  → log=one⏎two"]
         );
     }
 
     #[test]
-    fn outputs_by_name() {
-        let capture = Capture::new();
-        let lines = tracking::with_subscriber(capture.clone(), || {
-            let build = tracking::task("build").entered();
-            tracking::output("binary", "target/release/app").record();
-            for index in 0..3u64 {
-                tracking::output("shard", index).record();
-            }
-            tracking::output("manifest", tracking::attrs! { version: "1.4" }).record();
-            super::tree(&tree_of(&capture), build.id().unwrap(), Mode::Live)
-        });
-        assert!(
-            lines[0].ends_with("→ binary=target/release/app  → shard ×3  → manifest={…}"),
-            "{}",
-            lines[0]
+    fn outputs_are_shown_by_name() {
+        let mut tree = tree_of(&[(1, None, "build")]);
+        let binary = Value::String("target/release/app".to_owned());
+        tree.output(Some(node(1)), "binary", &binary);
+        for index in 0..3 {
+            tree.output(Some(node(1)), "shard", &Value::U64(index));
+        }
+        let manifest = Value::Map(tracking::attrs! { version: "1.4" });
+        tree.output(Some(node(1)), "manifest", &manifest);
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["build  … T  → binary=target/release/app  → shard ×3  → manifest={…}"]
         );
     }
 
     #[test]
-    fn numbers() {
-        assert_eq!(number(0.7799999999999999), "0.78");
-        assert_eq!(number(41.5), "41.5");
-        assert_eq!(number(2.0), "2");
-        assert_eq!(number(47988.1448), "47988");
-        assert_eq!(number(f64::NAN), "NaN");
+    fn a_task_read_from_a_report_shows_its_progress() {
+        let mut tree = tree_of(&[(1, None, "load")]);
+        update_task(&mut tree, 1, &update("x.0", 3, 12));
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["load  … T  █████░░░░░░░░░░░░░░░ 3/12"]
+        );
+    }
+
+    #[test]
+    fn a_task_that_never_finished_shows_so() {
+        let mut tree = tree_of(&[(1, None, "load")]);
+        tree.abandon(node(1));
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Final),
+            ["load  … T (unfinished)"]
+        );
+    }
+
+    #[test]
+    fn a_failed_task_shows_its_reason() {
+        let mut tree = Tree::default();
+        tree.start(node(1), None, remote("load"));
+        let failed = End {
+            outcome: Ended::Failed("no disk".to_owned()),
+            took: Duration::from_millis(1500),
+        };
+        tree.end(node(1), failed);
+
+        assert_eq!(lines(&tree, node(1), Mode::Final), ["load  ✗ T (no disk)"]);
+    }
+
+    #[test]
+    fn a_task_that_ended_in_a_way_that_is_not_known_shows_a_question_mark() {
+        let mut tree = Tree::default();
+        tree.start(node(1), None, remote("load"));
+        let unknown = End {
+            outcome: Ended::Unknown,
+            took: Duration::from_millis(1500),
+        };
+        tree.end(node(1), unknown);
+
+        assert_eq!(lines(&tree, node(1), Mode::Final), ["load  ? T"]);
+    }
+
+    #[test]
+    fn numbers_have_fewer_decimals_when_they_are_larger() {
+        let numbers = [
+            number(0.7799999999999999),
+            number(41.5),
+            number(2.0),
+            number(47988.1448),
+            number(f64::NAN),
+        ];
+
+        assert_eq!(numbers, ["0.78", "41.5", "2", "47988", "NaN"]);
     }
 }
