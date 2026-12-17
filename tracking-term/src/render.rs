@@ -1,4 +1,6 @@
-use crate::tree::{Ended, KEPT_EACH_END, Node, NodeId, Reading, Tree};
+use crate::end::Ended;
+use crate::reading::Reading;
+use crate::tree::{KEPT_EACH_END, Node, NodeId, Tree};
 use std::fmt::Write as _;
 use std::time::Duration;
 use tracking_core::record::Better;
@@ -12,7 +14,7 @@ const BAR_CELLS: usize = 20;
 
 /// `Live` is redrawn while tasks run; `Final` is printed once when a root ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Mode {
     Live,
     Final,
 }
@@ -23,19 +25,19 @@ enum Entry {
 }
 
 /// Returns one line per task in the tree under `root`.
-pub(crate) fn tree(tree: &Tree, root: NodeId, mode: Mode) -> Vec<String> {
+pub fn tree(tree: &Tree, root: NodeId, mode: Mode) -> Vec<String> {
     let mut lines = Vec::new();
     task(&mut lines, tree, root, mode, "", "");
     lines
 }
 
 /// A metric recorded with no current task.
-pub(crate) fn loose_metric(metric: &Reading) -> String {
+pub fn loose_metric(metric: &Reading) -> String {
     one_line(&format!("= {}", metric_text(metric)))
 }
 
 /// An output recorded with no current task.
-pub(crate) fn loose_output(name: &str, value: &Value) -> String {
+pub fn loose_output(name: &str, value: &Value) -> String {
     one_line(&format!("→ {name}={}", short(value)))
 }
 
@@ -264,20 +266,14 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Mode, number};
-    use crate::local;
-    use crate::tree::{NodeId, Tree};
+    use crate::end::{End, Ended};
+    use crate::testing::{self, frame_of, lines, node, remote};
+    use crate::tree::Tree;
+    use std::time::Duration;
     use tracking::subscriber::Capture;
 
-    fn tree_of(capture: &Capture) -> Tree {
-        let mut tree = Tree::default();
-        for record in capture.records() {
-            local::apply(&mut tree, &record);
-        }
-        tree
-    }
-
     #[test]
-    fn live_tree_hides_older_finished_children() {
+    fn the_live_tree_hides_older_finished_children() {
         let capture = Capture::new();
         let lines = tracking::with_subscriber(capture.clone(), || {
             let upload = tracking::task("upload").total(10).entered();
@@ -286,23 +282,23 @@ mod tests {
                 tracking::task!("shard", index).start();
             }
             let _open = tracking::task!("shard", index = 4u64).entered();
-            let root = upload.id().unwrap();
-            super::tree(&tree_of(&capture), NodeId::from(root), Mode::Live)
+            frame_of(&capture, upload.id().unwrap(), Mode::Live)
         });
-        assert_eq!(lines.len(), 5, "{lines:#?}");
-        assert!(lines[0].starts_with("upload  … "), "{}", lines[0]);
-        assert!(
-            lines[0].ends_with("████████░░░░░░░░░░░░ 4/10"),
-            "{}",
-            lines[0]
+
+        assert_eq!(
+            lines,
+            [
+                "upload  … T  ████████░░░░░░░░░░░░ 4/10",
+                "├─ ✓ 2 done",
+                "├─ shard index=2  ✓ T",
+                "├─ shard index=3  ✓ T",
+                "└─ shard index=4  … T",
+            ]
         );
-        assert_eq!(lines[1], "├─ ✓ 2 done");
-        assert!(lines[2].starts_with("├─ shard index=2  ✓ "), "{}", lines[2]);
-        assert!(lines[4].starts_with("└─ shard index=4  … "), "{}", lines[4]);
     }
 
     #[test]
-    fn ended_child_with_running_task_stays_shown() {
+    fn an_ended_child_with_a_running_task_stays_shown() {
         let capture = Capture::new();
         let lines = tracking::with_subscriber(capture.clone(), || {
             let root = tracking::task("root").start();
@@ -312,39 +308,49 @@ mod tests {
             for name in ["second", "third"] {
                 tracking::task(name).child_of(&root).start();
             }
-            super::tree(&tree_of(&capture), root.id().unwrap().into(), Mode::Live)
+            frame_of(&capture, root.id().unwrap(), Mode::Live)
         });
-        assert_eq!(lines.len(), 5, "{lines:#?}");
-        assert!(lines[1].starts_with("├─ first  ✓ "), "{}", lines[1]);
-        assert!(lines[2].starts_with("│  └─ running  … "), "{}", lines[2]);
-    }
 
-    #[test]
-    fn many_finished_children_are_counted() {
-        let capture = Capture::new();
-        let (lines, kept) = tracking::with_subscriber(capture.clone(), || {
-            let job = tracking::task("job").start();
-            for index in 0..20u64 {
-                tracking::task!("shard", parent = job, index).start();
-            }
-            let root = NodeId::from(job.id().unwrap());
-            let tree = tree_of(&capture);
-            let kept = tree.get(root).unwrap().children.len();
-            (super::tree(&tree, root, Mode::Final), kept)
-        });
-        assert_eq!(kept, 6);
-        assert_eq!(lines.len(), 8, "{lines:#?}");
-        assert!(lines[3].starts_with("├─ shard index=2  ✓ "), "{}", lines[3]);
-        assert_eq!(lines[4], "├─ … 14 more");
-        assert!(
-            lines[7].starts_with("└─ shard index=19  ✓ "),
-            "{}",
-            lines[7]
+        assert_eq!(
+            lines,
+            [
+                "root  … T",
+                "├─ first  ✓ T",
+                "│  └─ running  … T",
+                "├─ second  ✓ T",
+                "└─ third  ✓ T",
+            ]
         );
     }
 
     #[test]
-    fn last_value_of_each_metric() {
+    fn a_final_tree_counts_the_children_it_leaves_out() {
+        let capture = Capture::new();
+        let lines = tracking::with_subscriber(capture.clone(), || {
+            let job = tracking::task("job").start();
+            for index in 0..20u64 {
+                tracking::task!("shard", parent = job, index).start();
+            }
+            frame_of(&capture, job.id().unwrap(), Mode::Final)
+        });
+
+        assert_eq!(
+            lines,
+            [
+                "job  … T",
+                "├─ shard index=0  ✓ T",
+                "├─ shard index=1  ✓ T",
+                "├─ shard index=2  ✓ T",
+                "├─ … 14 more",
+                "├─ shard index=17  ✓ T",
+                "├─ shard index=18  ✓ T",
+                "└─ shard index=19  ✓ T",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_metric_shows_its_last_value() {
         let capture = Capture::new();
         let lines = tracking::with_subscriber(capture.clone(), || {
             let download = tracking::task("download").entered();
@@ -354,17 +360,10 @@ mod tests {
                     .record(chunk as f64 * 10.0);
             }
             tracking::metric("retries").lower_is_better().record(1.0);
-            super::tree(
-                &tree_of(&capture),
-                download.id().unwrap().into(),
-                Mode::Live,
-            )
+            frame_of(&capture, download.id().unwrap(), Mode::Live)
         });
-        assert!(
-            lines[0].ends_with("speed=30 MB/s  retries=1 ↓"),
-            "{}",
-            lines[0]
-        );
+
+        assert_eq!(lines, ["download  … T  speed=30 MB/s  retries=1 ↓"]);
     }
 
     #[test]
@@ -374,19 +373,14 @@ mod tests {
             let task = tracking::task("run").attr("cmd", "a\tb").entered();
             task.set_message("first\r\nsecond");
             tracking::output("log", "one\ntwo").record();
-            super::tree(&tree_of(&capture), task.id().unwrap().into(), Mode::Live)
+            frame_of(&capture, task.id().unwrap(), Mode::Live)
         });
-        assert_eq!(lines.len(), 1, "{lines:#?}");
-        assert!(lines[0].starts_with("run cmd=a b  … "), "{}", lines[0]);
-        assert!(
-            lines[0].ends_with("· first⏎second  → log=one⏎two"),
-            "{}",
-            lines[0]
-        );
+
+        assert_eq!(lines, ["run cmd=a b  … T  · first⏎second  → log=one⏎two"]);
     }
 
     #[test]
-    fn outputs_by_name() {
+    fn outputs_are_shown_by_name() {
         let capture = Capture::new();
         let lines = tracking::with_subscriber(capture.clone(), || {
             let build = tracking::task("build").entered();
@@ -395,21 +389,68 @@ mod tests {
                 tracking::output("shard", index).record();
             }
             tracking::output("manifest", tracking::attrs! { version: "1.4" }).record();
-            super::tree(&tree_of(&capture), build.id().unwrap().into(), Mode::Live)
+            frame_of(&capture, build.id().unwrap(), Mode::Live)
         });
-        assert!(
-            lines[0].ends_with("→ binary=target/release/app  → shard ×3  → manifest={…}"),
-            "{}",
-            lines[0]
+
+        assert_eq!(
+            lines,
+            ["build  … T  → binary=target/release/app  → shard ×3  → manifest={…}"]
         );
     }
 
     #[test]
-    fn numbers() {
-        assert_eq!(number(0.7799999999999999), "0.78");
-        assert_eq!(number(41.5), "41.5");
-        assert_eq!(number(2.0), "2");
-        assert_eq!(number(47988.1448), "47988");
-        assert_eq!(number(f64::NAN), "NaN");
+    fn a_task_read_from_a_report_shows_its_progress() {
+        let mut tree = Tree::default();
+        tree.start(node(1), None, remote("load"));
+        if let Some(task) = tree.remote_mut(node(1)) {
+            let testing::Line::TaskUpdate(update) = testing::update("x.0", 3, 12) else {
+                unreachable!()
+            };
+            task.update(update);
+        }
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live),
+            ["load  … T  █████░░░░░░░░░░░░░░░ 3/12"]
+        );
+    }
+
+    #[test]
+    fn a_failed_task_shows_its_reason() {
+        let mut tree = Tree::default();
+        tree.start(node(1), None, remote("load"));
+        let failed = End {
+            outcome: Ended::Failed("no disk".to_owned()),
+            took: Duration::from_millis(1500),
+        };
+        tree.end(node(1), failed);
+
+        assert_eq!(lines(&tree, node(1), Mode::Final), ["load  ✗ T (no disk)"]);
+    }
+
+    #[test]
+    fn a_task_that_ended_in_a_way_that_is_not_known_shows_a_question_mark() {
+        let mut tree = Tree::default();
+        tree.start(node(1), None, remote("load"));
+        let unknown = End {
+            outcome: Ended::Unknown,
+            took: Duration::from_millis(1500),
+        };
+        tree.end(node(1), unknown);
+
+        assert_eq!(lines(&tree, node(1), Mode::Final), ["load  ? T"]);
+    }
+
+    #[test]
+    fn numbers_have_fewer_decimals_when_they_are_larger() {
+        let numbers = [
+            number(0.7799999999999999),
+            number(41.5),
+            number(2.0),
+            number(47988.1448),
+            number(f64::NAN),
+        ];
+
+        assert_eq!(numbers, ["0.78", "41.5", "2", "47988", "NaN"]);
     }
 }

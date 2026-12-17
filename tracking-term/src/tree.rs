@@ -1,20 +1,20 @@
+use crate::end::End;
+use crate::reading::Reading;
+use crate::task::{Remote, Task};
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracking_core::record::{Better, Metric, Outcome, TaskEnd, TaskView};
-use tracking_core::{Attributes, Progress, TaskId, Value};
-use tracking_jsonl::format::{self, MetricLine, TaskEndLine, TaskStartLine, TaskUpdateLine};
+use tracking_core::{TaskId, Value};
 
 /// Finished children kept at each end of a task's list. The others are only counted.
-pub(crate) const KEPT_EACH_END: usize = 3;
+pub const KEPT_EACH_END: usize = 3;
 
 /// Identifies a task in a [`Tree`]. Ids of tasks from this process are the tasks' own ids,
 /// and ids of tasks read from reports are numbered by the reader, so one tree never mixes
 /// the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct NodeId(u64);
+pub struct NodeId(u64);
 
 impl NodeId {
-    pub(crate) fn new(number: u64) -> NodeId {
+    pub fn new(number: u64) -> NodeId {
         NodeId(number)
     }
 }
@@ -26,8 +26,8 @@ impl From<TaskId> for NodeId {
 }
 
 /// What the caller has to print after a record changed the tree.
-#[derive(Debug)]
-pub(crate) enum Notice {
+#[derive(Debug, PartialEq)]
+pub enum Notice {
     /// A root and everything under it ended: print its tree and remove it.
     Ended(NodeId),
     /// A line to print as it is.
@@ -36,252 +36,53 @@ pub(crate) enum Notice {
 
 /// Tasks that haven't been printed yet.
 #[derive(Debug, Default)]
-pub(crate) struct Tree {
+pub struct Tree {
     nodes: HashMap<NodeId, Node>,
     roots: Vec<NodeId>,
 }
 
 #[derive(Debug)]
-pub(crate) struct Node {
-    pub(crate) task: Task,
+pub struct Node {
+    pub task: Task,
     parent: Option<NodeId>,
-    pub(crate) children: Vec<NodeId>,
+    pub children: Vec<NodeId>,
     /// Finished children removed to save memory.
-    pub(crate) dropped: usize,
-    pub(crate) end: Option<End>,
+    pub dropped: usize,
+    pub end: Option<End>,
     /// The last value of each metric, in order of first appearance.
-    pub(crate) metrics: Vec<Reading>,
-    pub(crate) events: usize,
+    pub metrics: Vec<Reading>,
+    pub events: usize,
     /// Each output name, in order of first appearance.
-    pub(crate) outputs: Vec<Produced>,
-}
-
-/// A task of this process, which is read as it runs, or one read from a report.
-#[derive(Debug)]
-pub(crate) enum Task {
-    Local(TaskView),
-    Remote(Remote),
-}
-
-impl Task {
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Task::Local(view) => view.name(),
-            Task::Remote(remote) => &remote.name,
-        }
-    }
-
-    pub(crate) fn attributes(&self) -> Attributes {
-        match self {
-            Task::Local(view) => view.attributes(),
-            Task::Remote(remote) => remote.attributes.clone(),
-        }
-    }
-
-    pub(crate) fn unit(&self) -> Option<&str> {
-        match self {
-            Task::Local(view) => view.unit(),
-            Task::Remote(remote) => remote.unit.as_deref(),
-        }
-    }
-
-    pub(crate) fn progress(&self) -> Progress {
-        match self {
-            Task::Local(view) => view.progress(),
-            Task::Remote(remote) => remote.progress(),
-        }
-    }
-
-    pub(crate) fn message(&self) -> Option<String> {
-        match self {
-            Task::Local(view) => view.message(),
-            Task::Remote(remote) => remote.message.clone(),
-        }
-    }
-
-    pub(crate) fn started_at(&self) -> SystemTime {
-        match self {
-            Task::Local(view) => view.started_at(),
-            Task::Remote(remote) => remote.started_at,
-        }
-    }
-
-    pub(crate) fn elapsed(&self) -> Duration {
-        match self {
-            Task::Local(view) => view.elapsed(),
-            Task::Remote(remote) => remote.started_at.elapsed().unwrap_or_default(),
-        }
-    }
-}
-
-/// A task read from a report, as its lines last described it.
-#[derive(Debug)]
-pub(crate) struct Remote {
-    name: String,
-    attributes: Attributes,
-    unit: Option<String>,
-    started_at: SystemTime,
-    done: u64,
-    total: Option<u64>,
-    message: Option<String>,
-}
-
-impl Remote {
-    pub(crate) fn from_line(start: TaskStartLine) -> Remote {
-        Remote {
-            started_at: time(start.time),
-            name: start.name,
-            attributes: start.attributes,
-            unit: start.unit,
-            done: 0,
-            total: None,
-            message: None,
-        }
-    }
-
-    /// Applies an update the way a report does: `done`, `total` and `message` come together.
-    pub(crate) fn update(&mut self, update: TaskUpdateLine) {
-        if let Some(done) = update.done {
-            self.done = done;
-            self.total = update.total;
-            self.message = update.message;
-        }
-        self.attributes.extend(update.attributes);
-    }
-
-    fn progress(&self) -> Progress {
-        let mut progress = Progress::default();
-        progress.done = self.done;
-        progress.total = self.total;
-        progress
-    }
-}
-
-/// A metric as the tree shows it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Reading {
-    pub(crate) name: String,
-    pub(crate) value: f64,
-    pub(crate) unit: Option<String>,
-    pub(crate) better: Option<Better>,
-}
-
-impl From<&Metric> for Reading {
-    fn from(metric: &Metric) -> Reading {
-        Reading {
-            name: metric.name().to_owned(),
-            value: metric.value(),
-            unit: metric.unit().map(str::to_owned),
-            better: metric.better(),
-        }
-    }
-}
-
-impl From<MetricLine> for Reading {
-    fn from(metric: MetricLine) -> Reading {
-        let better = match metric.better {
-            Some(format::Better::Higher) => Some(Better::Higher),
-            Some(format::Better::Lower) => Some(Better::Lower),
-            _ => None,
-        };
-        Reading {
-            name: metric.name,
-            value: metric.value,
-            unit: metric.unit,
-            better,
-        }
-    }
+    pub outputs: Vec<Produced>,
 }
 
 /// The outputs of one name.
 #[derive(Debug)]
-pub(crate) struct Produced {
-    pub(crate) name: String,
-    pub(crate) last: Value,
-    pub(crate) count: usize,
-}
-
-#[derive(Debug)]
-pub(crate) struct End {
-    pub(crate) outcome: Ended,
-    pub(crate) took: Duration,
-}
-
-/// How a task ended.
-#[derive(Debug)]
-pub(crate) enum Ended {
-    Succeeded,
-    Failed(String),
-    Panicked,
-    Cancelled,
-    Unknown,
-}
-
-impl From<&TaskEnd> for End {
-    fn from(end: &TaskEnd) -> End {
-        let outcome = match end.outcome() {
-            Outcome::Succeeded => Ended::Succeeded,
-            Outcome::Failed { reason } => Ended::Failed(reason.clone()),
-            Outcome::Panicked => Ended::Panicked,
-            Outcome::Cancelled => Ended::Cancelled,
-            _ => Ended::Unknown,
-        };
-        End {
-            outcome,
-            took: end.duration(),
-        }
-    }
-}
-
-impl End {
-    /// The end of a task that started at `started_at`. A line without a duration gets the
-    /// time between the two lines.
-    pub(crate) fn from_line(end: TaskEndLine, started_at: SystemTime) -> End {
-        let outcome = match end.outcome {
-            format::Outcome::Succeeded => Ended::Succeeded,
-            format::Outcome::Failed => Ended::Failed(end.reason.unwrap_or_default()),
-            format::Outcome::Panicked => Ended::Panicked,
-            format::Outcome::Cancelled => Ended::Cancelled,
-            _ => Ended::Unknown,
-        };
-        let took = match end.duration {
-            Some(seconds) => seconds_to_duration(seconds),
-            None => time(end.time)
-                .duration_since(started_at)
-                .unwrap_or_default(),
-        };
-        End { outcome, took }
-    }
-}
-
-/// The time a line gives, in seconds since the Unix epoch.
-pub(crate) fn time(seconds: f64) -> SystemTime {
-    UNIX_EPOCH + seconds_to_duration(seconds)
-}
-
-fn seconds_to_duration(seconds: f64) -> Duration {
-    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+pub struct Produced {
+    pub name: String,
+    pub last: Value,
+    pub count: usize,
 }
 
 impl Tree {
-    pub(crate) fn get(&self, task: NodeId) -> Option<&Node> {
+    pub fn get(&self, task: NodeId) -> Option<&Node> {
         self.nodes.get(&task)
     }
 
-    pub(crate) fn contains(&self, task: NodeId) -> bool {
+    pub fn contains(&self, task: NodeId) -> bool {
         self.nodes.contains_key(&task)
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    pub(crate) fn roots(&self) -> &[NodeId] {
+    pub fn roots(&self) -> &[NodeId] {
         &self.roots
     }
 
     /// Adds a task under `parent`, or as a root if `parent` isn't in the tree.
-    pub(crate) fn start(&mut self, id: NodeId, parent: Option<NodeId>, task: Task) {
+    pub fn start(&mut self, id: NodeId, parent: Option<NodeId>, task: Task) {
         let parent = parent.filter(|parent| self.nodes.contains_key(parent));
         match parent.and_then(|parent| self.nodes.get_mut(&parent)) {
             Some(parent) => parent.children.push(id),
@@ -302,7 +103,7 @@ impl Tree {
 
     /// Moves a root under `parent`. Does nothing if `child` isn't a root, `parent` isn't in
     /// the tree, or `parent` is `child` or a task under it.
-    pub(crate) fn adopt(&mut self, child: NodeId, parent: NodeId) {
+    pub fn adopt(&mut self, child: NodeId, parent: NodeId) {
         let is_root = self.roots.contains(&child);
         if !is_root || !self.nodes.contains_key(&parent) || self.is_under(parent, child) {
             return;
@@ -317,7 +118,7 @@ impl Tree {
     }
 
     /// Removes one task. Its children become roots, and are returned.
-    pub(crate) fn detach(&mut self, task: NodeId) -> Vec<NodeId> {
+    pub fn detach(&mut self, task: NodeId) -> Vec<NodeId> {
         let Some(node) = self.nodes.remove(&task) else {
             return Vec::new();
         };
@@ -334,7 +135,7 @@ impl Tree {
         node.children
     }
 
-    pub(crate) fn remote_mut(&mut self, task: NodeId) -> Option<&mut Remote> {
+    pub fn remote_mut(&mut self, task: NodeId) -> Option<&mut Remote> {
         match &mut self.nodes.get_mut(&task)?.task {
             Task::Remote(remote) => Some(remote),
             Task::Local(_) => None,
@@ -345,7 +146,7 @@ impl Tree {
     ///
     /// A task can end before its children, so a root stays in the tree until the last task
     /// under it ends.
-    pub(crate) fn end(&mut self, task: NodeId, end: End) -> Option<NodeId> {
+    pub fn end(&mut self, task: NodeId, end: End) -> Option<NodeId> {
         self.nodes.get_mut(&task)?.end = Some(end);
         let mut task = task;
         while let Some(parent) = self.nodes.get(&task)?.parent {
@@ -357,7 +158,7 @@ impl Tree {
 
     /// Records the metric's value on the task. Returns the metric if the task isn't in the
     /// tree.
-    pub(crate) fn metric(&mut self, task: Option<NodeId>, metric: Reading) -> Result<(), Reading> {
+    pub fn metric(&mut self, task: Option<NodeId>, metric: Reading) -> Result<(), Reading> {
         let Some(node) = self.node_mut(task) else {
             return Err(metric);
         };
@@ -373,14 +174,14 @@ impl Tree {
     }
 
     /// Counts an event of the task. Does nothing if the task isn't in the tree.
-    pub(crate) fn event(&mut self, task: Option<NodeId>) {
+    pub fn event(&mut self, task: Option<NodeId>) {
         if let Some(node) = self.node_mut(task) {
             node.events += 1;
         }
     }
 
     /// Returns `false` if the output's task isn't in the tree.
-    pub(crate) fn output(&mut self, task: Option<NodeId>, name: &str, value: &Value) -> bool {
+    pub fn output(&mut self, task: Option<NodeId>, name: &str, value: &Value) -> bool {
         let Some(node) = self.node_mut(task) else {
             return false;
         };
@@ -403,7 +204,7 @@ impl Tree {
     }
 
     /// Removes a root and all its descendants.
-    pub(crate) fn remove_root(&mut self, root: NodeId) {
+    pub fn remove_root(&mut self, root: NodeId) {
         self.roots.retain(|&task| task != root);
         self.remove(root);
     }
@@ -434,7 +235,7 @@ impl Tree {
     }
 
     /// Returns `true` if the task and every task under it have ended.
-    pub(crate) fn is_done(&self, task: NodeId) -> bool {
+    pub fn is_done(&self, task: NodeId) -> bool {
         self.nodes.get(&task).is_some_and(|node| {
             node.end.is_some() && node.children.iter().all(|&child| self.is_done(child))
         })
@@ -463,5 +264,220 @@ impl Tree {
 
     fn node_mut(&mut self, task: Option<NodeId>) -> Option<&mut Node> {
         self.nodes.get_mut(&task?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeId, Tree};
+    use crate::reading::Reading;
+    use crate::testing::{finished, node, remote};
+    use tracking_core::Value;
+
+    fn tree_of(tasks: &[(u64, Option<u64>)]) -> Tree {
+        let mut tree = Tree::default();
+        for &(id, parent) in tasks {
+            tree.start(node(id), parent.map(node), remote("task"));
+        }
+        tree
+    }
+
+    fn children(tree: &Tree, task: u64) -> Vec<NodeId> {
+        tree.get(node(task)).unwrap().children.clone()
+    }
+
+    fn reading(name: &str, value: f64) -> Reading {
+        Reading {
+            name: name.to_owned(),
+            value,
+            unit: None,
+            better: None,
+        }
+    }
+
+    #[test]
+    fn a_task_under_a_known_parent_is_its_child() {
+        let tree = tree_of(&[(1, None), (2, Some(1))]);
+
+        assert_eq!(children(&tree, 1), [node(2)]);
+    }
+
+    #[test]
+    fn a_task_under_an_unknown_parent_is_a_root() {
+        let tree = tree_of(&[(2, Some(1))]);
+
+        assert_eq!(tree.roots(), [node(2)]);
+    }
+
+    #[test]
+    fn adopt_moves_a_root_under_the_parent() {
+        let mut tree = tree_of(&[(1, None), (2, None)]);
+
+        tree.adopt(node(2), node(1));
+
+        assert_eq!(
+            (tree.roots().to_vec(), children(&tree, 1)),
+            (vec![node(1)], vec![node(2)])
+        );
+    }
+
+    #[test]
+    fn adopt_ignores_a_parent_below_the_child() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+
+        tree.adopt(node(1), node(2));
+
+        assert_eq!(tree.roots(), [node(1)]);
+    }
+
+    #[test]
+    fn adopt_ignores_a_child_that_is_not_a_root() {
+        let mut tree = tree_of(&[(1, None), (2, None), (3, Some(2))]);
+
+        tree.adopt(node(3), node(1));
+
+        assert_eq!(children(&tree, 1), []);
+    }
+
+    #[test]
+    fn adopt_ignores_a_parent_that_is_not_in_the_tree() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        tree.adopt(node(1), node(9));
+
+        assert_eq!(tree.roots(), [node(1)]);
+    }
+
+    #[test]
+    fn detach_returns_the_children_as_roots() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(1))]);
+
+        let orphans = tree.detach(node(1));
+
+        assert_eq!(
+            (orphans, tree.roots().to_vec()),
+            (vec![node(2), node(3)], vec![node(2), node(3)])
+        );
+    }
+
+    #[test]
+    fn detach_removes_the_task_from_its_parent() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(1))]);
+
+        tree.detach(node(2));
+
+        assert_eq!(children(&tree, 1), [node(3)]);
+    }
+
+    #[test]
+    fn detach_of_a_task_that_is_not_in_the_tree_returns_nothing() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        assert_eq!(tree.detach(node(9)), []);
+    }
+
+    #[test]
+    fn end_returns_the_root_once_everything_under_it_ended() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+        tree.end(node(2), finished());
+
+        assert_eq!(tree.end(node(1), finished()), Some(node(1)));
+    }
+
+    #[test]
+    fn end_of_a_root_waits_for_its_open_children() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+
+        assert_eq!(tree.end(node(1), finished()), None);
+    }
+
+    #[test]
+    fn end_of_a_child_leaves_the_open_root() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+
+        assert_eq!(tree.end(node(2), finished()), None);
+    }
+
+    #[test]
+    fn end_of_a_task_that_is_not_in_the_tree_returns_nothing() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        assert_eq!(tree.end(node(9), finished()), None);
+    }
+
+    #[test]
+    fn finished_children_beyond_the_first_and_last_few_are_only_counted() {
+        let mut tree = tree_of(&[(1, None)]);
+        for child in 2..12 {
+            tree.start(node(child), Some(node(1)), remote("child"));
+            tree.end(node(child), finished());
+        }
+
+        let root = tree.get(node(1)).unwrap();
+
+        assert_eq!((root.children.len(), root.dropped), (6, 4));
+    }
+
+    #[test]
+    fn metric_keeps_the_last_value_of_each_name() {
+        let mut tree = tree_of(&[(1, None)]);
+        let _ = tree.metric(Some(node(1)), reading("loss", 1.0));
+
+        let _ = tree.metric(Some(node(1)), reading("loss", 2.0));
+
+        assert_eq!(tree.get(node(1)).unwrap().metrics, [reading("loss", 2.0)]);
+    }
+
+    #[test]
+    fn metric_of_a_task_that_is_not_in_the_tree_is_returned() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        let result = tree.metric(Some(node(9)), reading("loss", 1.0));
+
+        assert_eq!(result, Err(reading("loss", 1.0)));
+    }
+
+    #[test]
+    fn output_counts_the_outputs_of_a_name() {
+        let mut tree = tree_of(&[(1, None)]);
+        for _ in 0..3 {
+            tree.output(Some(node(1)), "shard", &Value::String("a".to_owned()));
+        }
+
+        let outputs = &tree.get(node(1)).unwrap().outputs;
+
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|output| output.count)
+                .collect::<Vec<_>>(),
+            [3]
+        );
+    }
+
+    #[test]
+    fn output_of_a_task_that_is_not_in_the_tree_is_not_attached() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        assert!(!tree.output(None, "shard", &Value::String("a".to_owned())));
+    }
+
+    #[test]
+    fn event_counts_the_events_of_a_task() {
+        let mut tree = tree_of(&[(1, None)]);
+
+        tree.event(Some(node(1)));
+        tree.event(Some(node(1)));
+
+        assert_eq!(tree.get(node(1)).unwrap().events, 2);
+    }
+
+    #[test]
+    fn remove_root_removes_everything_under_it() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+
+        tree.remove_root(node(1));
+
+        assert_eq!(tree.len(), 0);
     }
 }

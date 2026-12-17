@@ -1,5 +1,8 @@
+use crate::end::End;
+use crate::reading::Reading;
 use crate::render;
-use crate::tree::{End, NodeId, Notice, Reading, Remote, Task, Tree};
+use crate::task::{Remote, Task};
+use crate::tree::{NodeId, Notice, Tree};
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use tracking_jsonl::format::{Line, VERSION};
@@ -7,7 +10,7 @@ use tracking_jsonl::format::{Line, VERSION};
 /// A table of the sources of report lines, and the tasks they started, linked by the global
 /// ids the lines use.
 #[derive(Debug, Default)]
-pub(crate) struct Sources {
+pub struct Sources {
     names: HashMap<String, usize>,
     sources: Vec<Source>,
     /// Maps a global task id to the node of the task. It may hold the id of a task the tree
@@ -33,7 +36,7 @@ struct Source {
 impl Sources {
     /// Applies a line of `source`. A line that doesn't fit what the source wrote before is
     /// ignored.
-    pub(crate) fn apply(&mut self, tree: &mut Tree, source: &str, line: Line) -> Option<Notice> {
+    pub fn apply(&mut self, tree: &mut Tree, source: &str, line: Line) -> Option<Notice> {
         let slot = self.slot(source);
         if written_by(&line).is_some_and(|origin| self.sources[slot].newer.contains(origin)) {
             return None;
@@ -105,7 +108,7 @@ impl Sources {
 
     /// Forgets everything `source` wrote: its tasks leave the tree, and tasks of other sources
     /// that were under them become roots until the tasks start again.
-    pub(crate) fn restart(&mut self, tree: &mut Tree, source: &str) {
+    pub fn restart(&mut self, tree: &mut Tree, source: &str) {
         let Some(&slot) = self.names.get(source) else {
             return;
         };
@@ -206,4 +209,299 @@ fn loose_origin<'a>(task: &'a Option<String>, own: &'a Option<String>) -> Option
 /// The origin of a global task id: everything before the first `.`.
 fn origin(task: &str) -> &str {
     task.split_once('.').map_or(task, |(origin, _)| origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sources;
+    use crate::reading::Reading;
+    use crate::testing::{self, line};
+    use crate::tree::{NodeId, Notice, Tree};
+    use tracking_jsonl::format::Line;
+
+    #[derive(Default)]
+    struct Rig {
+        sources: Sources,
+        tree: Tree,
+    }
+
+    impl Rig {
+        fn push(&mut self, source: &str, line: Line) -> Option<Notice> {
+            self.sources.apply(&mut self.tree, source, line)
+        }
+
+        fn start(&mut self, source: &str, task: &str, parent: Option<&str>) {
+            self.push(source, testing::start(task, parent, task));
+        }
+
+        fn restart(&mut self, source: &str) {
+            self.sources.restart(&mut self.tree, source);
+        }
+
+        fn id(&self, task: &str) -> NodeId {
+            self.sources.node(&self.tree, task).unwrap()
+        }
+
+        fn name(&self, node: NodeId) -> &str {
+            self.tree.get(node).unwrap().task.name()
+        }
+
+        fn roots(&self) -> Vec<&str> {
+            let roots = self.tree.roots().iter();
+            roots.map(|&root| self.name(root)).collect()
+        }
+
+        fn children(&self, task: &str) -> Vec<&str> {
+            let children = &self.tree.get(self.id(task)).unwrap().children;
+            children.iter().map(|&child| self.name(child)).collect()
+        }
+    }
+
+    #[test]
+    fn the_first_task_of_a_process_goes_under_the_parent_of_the_process() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+        rig.push("job", testing::process("b", Some("a.1")));
+
+        rig.start("job", "b.1", None);
+
+        assert_eq!(rig.children("a.1"), ["b.1"]);
+    }
+
+    #[test]
+    fn a_task_whose_parent_has_not_started_is_a_root() {
+        let mut rig = Rig::default();
+
+        rig.start("job", "b.1", Some("a.1"));
+
+        assert_eq!(rig.roots(), ["b.1"]);
+    }
+
+    #[test]
+    fn a_parent_that_starts_later_adopts_the_waiting_task() {
+        let mut rig = Rig::default();
+        rig.start("child", "b.1", Some("a.1"));
+
+        rig.start("host", "a.1", None);
+
+        assert_eq!(
+            (rig.roots(), rig.children("a.1")),
+            (vec!["a.1"], vec!["b.1"])
+        );
+    }
+
+    #[test]
+    fn a_task_that_names_itself_as_its_parent_is_a_root() {
+        let mut rig = Rig::default();
+
+        rig.start("job", "a.1", Some("a.1"));
+
+        assert_eq!(rig.roots(), ["a.1"]);
+    }
+
+    #[test]
+    fn tasks_that_name_each_other_as_parents_do_not_loop() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", Some("a.2"));
+
+        rig.start("job", "a.2", Some("a.1"));
+
+        assert_eq!(
+            (rig.roots(), rig.children("a.1")),
+            (vec!["a.1"], vec!["a.2"])
+        );
+    }
+
+    #[test]
+    fn a_task_that_starts_twice_is_kept_once() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        rig.start("job", "a.1", None);
+
+        assert_eq!(rig.tree.len(), 1);
+    }
+
+    #[test]
+    fn lines_of_a_process_with_a_newer_format_are_ignored() {
+        let mut rig = Rig::default();
+        let newer = r#"{"type":"process","version":99,"origin":"z","pid":1,"time":0}"#;
+        rig.push("job", line(newer));
+
+        rig.start("job", "z.1", None);
+
+        assert_eq!(rig.tree.len(), 0);
+    }
+
+    #[test]
+    fn an_update_sets_the_progress_of_the_task() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        rig.push("job", testing::update("a.1", 3, 12));
+
+        let progress = rig.tree.get(rig.id("a.1")).unwrap().task.progress();
+        assert_eq!((progress.done, progress.total), (3, Some(12)));
+    }
+
+    #[test]
+    fn the_end_of_a_root_is_noticed() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        let notice = rig.push("job", testing::end("a.1"));
+
+        assert_eq!(notice, Some(Notice::Ended(rig.id("a.1"))));
+    }
+
+    #[test]
+    fn the_end_of_a_child_is_not_noticed() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+        rig.start("job", "a.2", Some("a.1"));
+
+        assert_eq!(rig.push("job", testing::end("a.2")), None);
+    }
+
+    #[test]
+    fn the_end_of_an_unknown_task_is_not_noticed() {
+        let mut rig = Rig::default();
+
+        assert_eq!(rig.push("job", testing::end("a.1")), None);
+    }
+
+    #[test]
+    fn a_metric_is_kept_by_its_task() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        rig.push("job", testing::metric(Some("a.1"), "rows", 12.0));
+
+        let metrics = &rig.tree.get(rig.id("a.1")).unwrap().metrics;
+        let rows = Reading {
+            name: "rows".to_owned(),
+            value: 12.0,
+            unit: None,
+            better: None,
+        };
+        assert_eq!(metrics, &[rows]);
+    }
+
+    #[test]
+    fn a_metric_outside_every_task_is_a_line_to_print() {
+        let mut rig = Rig::default();
+
+        let notice = rig.push("job", testing::metric(None, "rows", 12.0));
+
+        assert_eq!(notice, Some(Notice::Loose("= rows=12".to_owned())));
+    }
+
+    #[test]
+    fn a_metric_of_an_unknown_task_is_not_noticed() {
+        let mut rig = Rig::default();
+
+        assert_eq!(
+            rig.push("job", testing::metric(Some("a.1"), "rows", 12.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_output_is_kept_by_its_task() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        rig.push("job", testing::output(Some("a.1"), "table", "users"));
+
+        let outputs = &rig.tree.get(rig.id("a.1")).unwrap().outputs;
+        assert_eq!(outputs.len(), 1);
+    }
+
+    #[test]
+    fn an_output_outside_every_task_is_a_line_to_print() {
+        let mut rig = Rig::default();
+
+        let notice = rig.push("job", testing::output(None, "table", "users"));
+
+        assert_eq!(notice, Some(Notice::Loose("→ table=users".to_owned())));
+    }
+
+    #[test]
+    fn an_event_is_counted_by_its_task() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        rig.push("job", testing::event("a.1"));
+
+        assert_eq!(rig.tree.get(rig.id("a.1")).unwrap().events, 1);
+    }
+
+    #[test]
+    fn a_line_of_a_type_that_is_not_known_changes_nothing() {
+        let mut rig = Rig::default();
+
+        let notice = rig.push("job", line(r#"{"type":"from_the_future"}"#));
+
+        assert_eq!((notice, rig.tree.len()), (None, 0));
+    }
+
+    #[test]
+    fn restart_removes_the_tasks_of_the_source() {
+        let mut rig = Rig::default();
+        rig.start("one", "a.1", None);
+        rig.start("two", "b.1", None);
+
+        rig.restart("one");
+
+        assert_eq!(rig.roots(), ["b.1"]);
+    }
+
+    #[test]
+    fn restart_leaves_the_tasks_under_the_removed_ones_as_roots() {
+        let mut rig = Rig::default();
+        rig.start("host", "a.1", None);
+        rig.start("child", "b.1", Some("a.1"));
+
+        rig.restart("host");
+
+        assert_eq!(rig.roots(), ["b.1"]);
+    }
+
+    #[test]
+    fn tasks_that_lost_their_parent_go_under_it_when_it_starts_again() {
+        let mut rig = Rig::default();
+        rig.start("host", "a.1", None);
+        rig.start("child", "b.1", Some("a.1"));
+        rig.restart("host");
+
+        rig.start("host", "a.1", None);
+
+        assert_eq!(
+            (rig.roots(), rig.children("a.1")),
+            (vec!["a.1"], vec!["b.1"])
+        );
+    }
+
+    #[test]
+    fn restart_of_a_source_that_was_never_pushed_changes_nothing() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+
+        rig.restart("other");
+
+        assert_eq!(rig.tree.len(), 1);
+    }
+
+    #[test]
+    fn ids_of_removed_tasks_are_forgotten_once_they_are_most_of_the_table() {
+        let mut rig = Rig::default();
+        rig.start("job", "a.1", None);
+        for index in 0..3000 {
+            let task = format!("a.{}", index + 2);
+            rig.start("job", &task, Some("a.1"));
+            rig.push("job", testing::end(&task));
+        }
+
+        assert!(rig.sources.ids.len() < 1100, "{}", rig.sources.ids.len());
+    }
 }
