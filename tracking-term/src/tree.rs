@@ -2,6 +2,7 @@ use crate::end::End;
 use crate::reading::Reading;
 use crate::task::{Remote, Task};
 use std::collections::HashMap;
+use std::mem;
 use tracking_core::{TaskId, Value};
 
 /// Finished children kept at each end of a task's list. The others are only counted.
@@ -39,6 +40,8 @@ pub enum Notice {
 pub struct Tree {
     nodes: HashMap<NodeId, Node>,
     roots: Vec<NodeId>,
+    /// Scratch usage: the finished children of the parent being compacted, in order.
+    finished: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -244,18 +247,25 @@ impl Tree {
         let Some(node) = self.nodes.get(&parent) else {
             return;
         };
-        let is_finished = |child: &NodeId| self.is_done(*child);
-        if node
-            .children
-            .iter()
-            .filter(|child| is_finished(child))
-            .count()
-            <= 2 * KEPT_EACH_END
-        {
-            return;
+        let mut finished = mem::take(&mut self.finished);
+        finished.clear();
+        finished.extend(
+            node.children
+                .iter()
+                .copied()
+                .filter(|&child| self.is_done(child)),
+        );
+        if finished.len() > 2 * KEPT_EACH_END {
+            self.drop_children(
+                parent,
+                &finished[KEPT_EACH_END..finished.len() - KEPT_EACH_END],
+            );
         }
-        let finished: Vec<NodeId> = node.children.iter().copied().filter(is_finished).collect();
-        let removed = &finished[KEPT_EACH_END..finished.len() - KEPT_EACH_END];
+        self.finished = finished;
+    }
+
+    /// Removes `removed`, children of `parent`, and counts them as dropped.
+    fn drop_children(&mut self, parent: NodeId, removed: &[NodeId]) {
         for &child in removed {
             self.remove(child);
         }
@@ -340,9 +350,10 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::{NodeId, Tree};
-    use crate::end::Ended;
+    use crate::end::{End, Ended};
     use crate::reading::Reading;
     use crate::testing::{finished, node, remote};
+    use std::time::Duration;
     use tracking_core::Value;
 
     fn tree_of(tasks: &[(u64, Option<u64>)]) -> Tree {
@@ -474,6 +485,109 @@ mod tests {
         let mut tree = tree_of(&[(1, None)]);
 
         assert_eq!(tree.end(node(9), finished()), None);
+    }
+
+    #[test]
+    fn a_second_end_of_a_task_is_ignored() {
+        let mut tree = tree_of(&[(1, None)]);
+        tree.end(node(1), finished());
+
+        let ended = tree.end(node(1), End::unfinished(Duration::ZERO));
+
+        let outcome = tree.get(node(1)).and_then(|node| node.end.as_ref());
+        assert_eq!(
+            (ended, outcome.map(|end| &end.outcome)),
+            (None, Some(&Ended::Succeeded))
+        );
+    }
+
+    #[test]
+    fn a_child_started_under_an_ended_task_keeps_it_open() {
+        let mut tree = tree_of(&[(1, None)]);
+        tree.end(node(1), finished());
+
+        tree.start(node(2), Some(node(1)), remote("late"));
+
+        assert!(!tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn a_child_started_under_an_ended_task_keeps_its_ancestors_open() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+        tree.end(node(2), finished());
+
+        tree.start(node(3), Some(node(2)), remote("late"));
+
+        assert_eq!(tree.end(node(1), finished()), None);
+    }
+
+    #[test]
+    fn adopting_an_open_root_keeps_the_parent_open() {
+        let mut tree = tree_of(&[(1, None), (2, None)]);
+        tree.end(node(1), finished());
+
+        tree.adopt(node(2), node(1));
+
+        assert!(!tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn adopting_a_done_root_leaves_the_parent_done() {
+        let mut tree = tree_of(&[(1, None), (2, None)]);
+        tree.end(node(1), finished());
+        tree.end(node(2), finished());
+
+        tree.adopt(node(2), node(1));
+
+        assert!(tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn adopting_done_roots_counts_the_finished_children_beyond_the_first_and_last_few() {
+        let mut tree = tree_of(&[(1, None)]);
+        for child in 2..12 {
+            tree.start(node(child), None, remote("child"));
+            tree.end(node(child), finished());
+        }
+
+        for child in 2..12 {
+            tree.adopt(node(child), node(1));
+        }
+
+        let root = tree.get(node(1)).unwrap();
+        assert_eq!((root.children.len(), root.dropped), (6, 4));
+    }
+
+    #[test]
+    fn detaching_the_last_open_child_lets_the_parent_be_done() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+        tree.end(node(1), finished());
+
+        tree.detach(node(2));
+
+        assert!(tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn the_root_is_done_once_a_child_detached_while_open_ends() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+        tree.end(node(1), finished());
+        tree.end(node(2), finished());
+        tree.detach(node(2));
+
+        let ended = tree.end(node(3), finished());
+
+        assert_eq!((ended, tree.is_done(node(1))), (Some(node(3)), true));
+    }
+
+    #[test]
+    fn a_task_whose_children_are_still_open_is_not_done() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+        tree.end(node(1), finished());
+
+        tree.end(node(2), finished());
+
+        assert!(!tree.is_done(node(1)));
     }
 
     #[test]
