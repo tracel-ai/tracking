@@ -1,5 +1,5 @@
 //! A [tracking](https://github.com/jwric/tracking) subscriber that shows the task tree in the
-//! terminal.
+//! terminal, and a view that shows the tasks of other processes from their reports.
 //!
 //! ```no_run
 //! use tracking_term::TerminalSubscriber;
@@ -33,21 +33,45 @@
 //! the others, so a long run with many small tasks uses little memory. On the caller's
 //! thread it only updates that tree; the redraws happen on a thread of its own. A final tree
 //! is written on the thread that ends the top-level task.
+//!
+//! # Tasks of other processes
+//!
+//! A program that runs a job can show the job's tasks too. The job writes a report, as
+//! described in [`tracking-jsonl`](https://docs.rs/tracking-jsonl), and the program hands
+//! each line of it to a [`LiveTree`], together with the text the job prints. The tasks of
+//! every process that wrote to the report are drawn the same way, nested under the task that
+//! started them, below the printed text:
+//!
+//! ```no_run
+//! use tracking_term::LiveTree;
+//!
+//! let tree = LiveTree::stderr();
+//! # let report_lines: Vec<String> = Vec::new();
+//! # let job_output: Vec<Vec<u8>> = Vec::new();
+//! for line in &report_lines {
+//!     tree.push("report", line);
+//! }
+//! for chunk in &job_output {
+//!     tree.print(chunk);
+//! }
+//! ```
 
+mod live;
+mod local;
 mod render;
 mod screen;
+mod shared;
+mod sources;
 mod tree;
 
-use screen::Screen;
+pub use live::LiveTree;
+
+use shared::{Shared, lock};
 use std::fmt;
-use std::io::{self, IsTerminal, Write};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::Duration;
+use std::io::{self, IsTerminal};
+use std::sync::Arc;
 use tracking_core::Subscriber;
 use tracking_core::record::Record;
-
-const REDRAW_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A subscriber that shows the task tree on stderr.
 ///
@@ -55,13 +79,6 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 pub struct TerminalSubscriber {
     shared: Arc<Shared>,
-}
-
-struct Shared {
-    screen: Mutex<Screen>,
-    /// Held while text is written, so frames are written in the order they were drawn. It is
-    /// taken before `screen`, never while holding it.
-    out: Mutex<Box<dyn Write + Send>>,
 }
 
 impl TerminalSubscriber {
@@ -73,45 +90,14 @@ impl TerminalSubscriber {
         let live = io::stderr().is_terminal();
         let subscriber = TerminalSubscriber::new(Box::new(io::stderr()), live);
         if live {
-            subscriber.spawn_redraw();
+            Shared::spawn_redraw(&subscriber.shared);
         }
         subscriber
     }
 
-    pub(crate) fn new(out: Box<dyn Write + Send>, live: bool) -> TerminalSubscriber {
-        let shared = Shared {
-            screen: Mutex::new(Screen::new(live)),
-            out: Mutex::new(out),
-        };
+    pub(crate) fn new(out: Box<dyn io::Write + Send>, live: bool) -> TerminalSubscriber {
         TerminalSubscriber {
-            shared: Arc::new(shared),
-        }
-    }
-
-    fn spawn_redraw(&self) {
-        let shared = Arc::downgrade(&self.shared);
-        let redraw = move || {
-            while let Some(shared) = shared.upgrade() {
-                shared.write();
-                drop(shared);
-                thread::sleep(REDRAW_INTERVAL);
-            }
-        };
-        // If the thread can't be spawned, final trees are still printed.
-        let _ = thread::Builder::new()
-            .name("tracking-term".to_owned())
-            .spawn(redraw);
-    }
-}
-
-impl Shared {
-    /// Draws under the screen's lock, then writes with only the output's lock held.
-    fn write(&self) {
-        let mut out = lock(&self.out);
-        let text = lock(&self.screen).draw();
-        if !text.is_empty() {
-            let _ = out.write_all(text.as_bytes());
-            let _ = out.flush();
+            shared: Shared::new(out, live),
         }
     }
 }
@@ -129,10 +115,6 @@ impl Subscriber for TerminalSubscriber {
             self.shared.write();
         }
     }
-}
-
-fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

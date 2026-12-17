@@ -60,7 +60,7 @@ tracking::set_global_subscriber((TerminalSubscriber::stderr(), jsonl))?;
 | [`tracking`](tracking) | The API for reporting. Programs and libraries depend on this. |
 | [`tracking-core`](tracking-core) | The task handle, the records, attribute values and the `Subscriber` trait. Subscribers depend on this. |
 | [`tracking-macros`](tracking-macros) | The `#[instrument]` attribute. `tracking` re-exports it. |
-| [`tracking-term`](tracking-term) | Shows the tree in the terminal. |
+| [`tracking-term`](tracking-term) | Shows the tree in the terminal, from this process or from the reports of others. |
 | [`tracking-jsonl`](tracking-jsonl) | Writes the tree to a JSON Lines file and reads it back. See [FORMAT.md](FORMAT.md). |
 
 `tracking` re-exports `tracking-core`, the same way `tracing` re-exports `tracing-core`. The
