@@ -355,7 +355,7 @@ fn write_number(out: &mut String, value: f64) {
 /// Writes `text` on one line: a newline becomes `⏎` and other control characters become
 /// spaces, so a value can't break the tree or the terminal.
 fn write_one_line(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
-    // Unicode Cc control chars are U+0000..=U+001F, U+007F, and U+0080..=U+009F (UTF-8 lead 0xC2).
+    // Every control character starts with one of these bytes in UTF-8.
     if !text.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xC2) {
         return f.write_str(text);
     }

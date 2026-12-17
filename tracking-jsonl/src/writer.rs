@@ -16,7 +16,7 @@ use tracking_core::{Attributes, Progress, TaskId, Value};
 /// Pending bytes that trigger a write before the next interval, unless flushing manually.
 const PENDING_LIMIT: usize = 64 * 1024;
 
-/// Maximum messages drained via `try_recv` before re-checking the periodic flush deadline.
+/// Records taken from the channel without waiting before the flush deadline is checked again.
 const DRAIN_BATCH: usize = 64;
 
 /// Records held on the caller's side until a flush, when flushing manually.
@@ -199,7 +199,6 @@ impl Writer {
             match received {
                 Ok(Message::Record(record)) => {
                     self.on_record(record);
-                    // Drain immediately available records in a batch to amortize `Instant::now()`.
                     for _ in 0..DRAIN_BATCH {
                         match messages.try_recv() {
                             Ok(Message::Record(record)) => self.on_record(record),

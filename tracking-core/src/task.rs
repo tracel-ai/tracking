@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Instant, SystemTime};
 
-/// Number of task ids reserved per thread to avoid atomic contention on `NEXT`.
+/// Number of task ids a thread takes from `NEXT_ID` at once.
 const ID_BLOCK: u64 = 256;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -24,10 +24,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// Per-thread range `[next, end)` of pre-allocated task ids.
     static LOCAL_ID: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-    /// Tasks entered on this thread. The last one is current.
+    /// Tasks entered on this thread. The last one that hasn't ended is current.
     ///
-    /// Stores `Arc<State>` directly rather than `Task` so entering/leaving never bumps the
-    /// live `handles` counter (the `Entered` / `EnteredTask` guard keeps its `Task` alive).
+    /// Entering a task doesn't count a handle: the guard that entered it holds one. A task
+    /// whose guard was forgotten can end while it is here.
     static ENTERED: RefCell<Vec<Arc<State>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -106,9 +106,8 @@ struct Rare {
 
 /// A task's data, shared by its `Task` handles and by the `TaskView`s subscribers keep.
 ///
-/// Using a single `Arc<State>` with an explicit `handles` counter avoids a second heap
-/// allocation while still ending the task when its last `Task` handle drops (even while
-/// subscribers hold `TaskView`s).
+/// It counts the `Task` handles itself, so the task ends when the last one is dropped, even
+/// while subscribers still hold views.
 pub(crate) struct State {
     pub(crate) id: TaskId,
     pub(crate) parent: Option<TaskId>,
@@ -563,7 +562,6 @@ impl Task {
     /// cancellation, but not a panic.
     pub fn fail(&self, reason: impl Into<String>) {
         if let Some(state) = &self.state {
-            // Fast check before allocating reason if already failed or panicked.
             if state.ending_kind.load(Ordering::Acquire) >= ENDING_FAILED {
                 return;
             }
