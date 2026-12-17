@@ -441,9 +441,7 @@ impl Writer {
 
     #[inline]
     fn push_json(&mut self, line: &impl Serialize) {
-        if serde_json::to_writer(&mut self.pending, line).is_ok() {
-            self.pending.push(b'\n');
-        }
+        push_line(&mut self.pending, line);
     }
 
     /// Writes all pending lines in one call. With `O_APPEND`, lines from other processes
@@ -458,8 +456,211 @@ impl Writer {
     }
 }
 
+/// Appends `line` and a newline to `pending`, or nothing if `line` fails to serialize.
+fn push_line(pending: &mut Vec<u8>, line: &impl Serialize) {
+    let len = pending.len();
+    match serde_json::to_writer(&mut *pending, line) {
+        Ok(()) => pending.push(b'\n'),
+        Err(_) => pending.truncate(len),
+    }
+}
+
 #[inline]
 fn unix_seconds(time: SystemTime) -> f64 {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     since_epoch.as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BorrowedEvent, BorrowedMetric, BorrowedOutput, BorrowedProcess, BorrowedTaskEnd,
+        BorrowedTaskStart, BorrowedTaskUpdate, GlobalId, push_line,
+    };
+    use crate::format::{Better, Line, Outcome};
+    use serde::Serialize;
+    use serde::ser::{Error, SerializeStruct, Serializer};
+    use tracking_core::record::Record;
+    use tracking_core::{Attributes, Subscriber, TaskBuilder, TaskId, Value, set_default};
+
+    struct Ignore;
+
+    impl Subscriber for Ignore {
+        fn on_record(&self, _: &Record) {}
+    }
+
+    /// Fails after writing its first field.
+    struct Failing;
+
+    impl Serialize for Failing {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut line = serializer.serialize_struct("Failing", 2)?;
+            line.serialize_field("type", "event")?;
+            Err(S::Error::custom("failed"))
+        }
+    }
+
+    fn task_id() -> TaskId {
+        let _guard = set_default(Ignore);
+        TaskBuilder::new("task").start().id().unwrap()
+    }
+
+    fn attributes() -> Attributes {
+        let mut attributes = Attributes::new();
+        attributes.insert("z", f64::NAN);
+        attributes.insert("a", "x");
+        attributes
+    }
+
+    fn json(line: &impl Serialize) -> String {
+        serde_json::to_string(line).unwrap()
+    }
+
+    /// The line as `Line` writes it back after reading it.
+    fn rewritten(text: &str) -> String {
+        text.parse::<Line>().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_process_line_reads_back_as_written() {
+        let line = |parent, cwd| BorrowedProcess {
+            r#type: "process",
+            version: 1,
+            origin: "a",
+            pid: 7,
+            parent,
+            cwd,
+            time: 1.5,
+        };
+        let (full, bare) = (
+            json(&line(Some("b.1"), Some("/w"))),
+            json(&line(None, None)),
+        );
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn a_task_start_line_reads_back_as_written() {
+        let (id, attributes, empty) = (task_id(), attributes(), Attributes::new());
+        let line = |parent, attributes, unit| BorrowedTaskStart {
+            r#type: "task_start",
+            task: GlobalId("a", id),
+            parent,
+            name: "load",
+            attributes,
+            unit,
+            time: 1.5,
+        };
+        let full = json(&line(Some(GlobalId("a", id)), &attributes, Some("B")));
+        let bare = json(&line(None, &empty, None));
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn a_task_update_line_reads_back_as_written() {
+        let (id, attributes, empty) = (task_id(), attributes(), Attributes::new());
+        let line = |done, total, message, attributes| BorrowedTaskUpdate {
+            r#type: "task_update",
+            task: GlobalId("a", id),
+            done,
+            total,
+            message,
+            attributes,
+            time: 1.5,
+        };
+        let full = json(&line(Some(3), Some(9), Some("step"), &attributes));
+        let bare = json(&line(None, None, None, &empty));
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn a_metric_line_reads_back_as_written() {
+        let (id, attributes, empty) = (task_id(), attributes(), Attributes::new());
+        let line = |task, origin, unit, better, attributes| BorrowedMetric {
+            r#type: "metric",
+            task,
+            origin,
+            name: "loss",
+            value: f64::INFINITY,
+            unit,
+            better,
+            attributes,
+            time: 1.5,
+        };
+        let full = json(&line(
+            Some(GlobalId("a", id)),
+            None,
+            Some("ms"),
+            Some(Better::Lower),
+            &attributes,
+        ));
+        let bare = json(&line(None, Some("a"), None, None, &empty));
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn an_event_line_reads_back_as_written() {
+        let (id, attributes, empty) = (task_id(), attributes(), Attributes::new());
+        let line = |task, origin, attributes| BorrowedEvent {
+            r#type: "event",
+            task,
+            origin,
+            name: "retry",
+            attributes,
+            time: 1.5,
+        };
+        let full = json(&line(Some(GlobalId("a", id)), None, &attributes));
+        let bare = json(&line(None, Some("a"), &empty));
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn an_output_line_reads_back_as_written() {
+        let (id, attributes, empty) = (task_id(), attributes(), Attributes::new());
+        let value = Value::List(vec![Value::F64(f64::NAN), Value::U64(1)]);
+        let line = |task, origin, value, attributes| BorrowedOutput {
+            r#type: "output",
+            task,
+            origin,
+            name: "image",
+            value,
+            attributes,
+            time: 1.5,
+        };
+        let full = json(&line(Some(GlobalId("a", id)), None, &value, &attributes));
+        let bare = json(&line(None, Some("a"), &Value::Null, &empty));
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn a_task_end_line_reads_back_as_written() {
+        let id = task_id();
+        let line = |outcome, reason, duration| BorrowedTaskEnd {
+            r#type: "task_end",
+            task: GlobalId("a", id),
+            outcome,
+            reason,
+            duration,
+            time: 1.5,
+        };
+        let full = json(&line(Outcome::Failed, Some("oom"), Some(0.25)));
+        let bare = json(&line(Outcome::Succeeded, None, None));
+
+        assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn a_line_that_fails_to_serialize_leaves_the_pending_lines() {
+        let mut pending = b"{}\n".to_vec();
+
+        push_line(&mut pending, &Failing);
+
+        assert_eq!(pending, b"{}\n");
+    }
 }

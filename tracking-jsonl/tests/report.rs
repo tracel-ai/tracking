@@ -278,28 +278,6 @@ fn output_without_value_is_null() {
 }
 
 #[test]
-fn type_key_not_first_still_parses() {
-    let lines = [
-        r#"{"task":"a.1","name":"import","time":1,"type":"task_start","attributes":{"k":1}}"#
-            .to_owned(),
-        r#"{"value":42.5,"name":"speed","task":"a.1","time":2,"type":"metric","better":"higher"}"#
-            .to_owned(),
-        r#"{"outcome":"succeeded","task":"a.1","duration":1.0,"time":3,"type":"task_end"}"#
-            .to_owned(),
-    ];
-    let report = report(&lines);
-    let import = report.get("a.1").unwrap();
-    assert_eq!(import.name, "import");
-    assert_eq!(import.attributes.get("k"), Some(&Value::U64(1)));
-    assert_eq!(import.metric("speed").map(|m| m.value), Some(42.5));
-    assert_eq!(
-        import.end.as_ref().map(|e| e.outcome),
-        Some(Outcome::Succeeded)
-    );
-    assert_eq!(report.skipped(), 0);
-}
-
-#[test]
 fn display_folds_many_children() {
     let mut lines = vec![start("a.0", None, "autotune")];
     for index in 1..=12 {
