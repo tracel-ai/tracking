@@ -36,7 +36,7 @@ thread_local! {
 /// Ids are not reused. Each thread takes its ids from a block of its own, so ids follow the
 /// order tasks started in on one thread, but not across threads. To refer to a task from
 /// another process, use [`Origin::global_id`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TaskId(NonZeroU64);
 
 impl TaskId {
