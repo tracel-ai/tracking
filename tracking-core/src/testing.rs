@@ -31,17 +31,19 @@ impl Subscriber for Capture {
     }
 }
 
-/// Panics on the records of one kind: the starts of tasks, or their ends.
-pub enum Panicking {
-    OnStart,
-    OnEnd,
+/// Panics on the starts of tasks, on their ends, or on every record.
+pub enum PanicsOn {
+    Start,
+    End,
+    Every,
 }
 
-impl Subscriber for Panicking {
+impl Subscriber for PanicsOn {
     fn on_record(&self, record: &Record) {
         match (self, record) {
-            (Panicking::OnStart, Record::TaskStart(_)) => panic!("the subscriber panicked"),
-            (Panicking::OnEnd, Record::TaskEnd(_)) => panic!("the subscriber panicked"),
+            (PanicsOn::Start, Record::TaskStart(_)) => panic!("the subscriber panicked"),
+            (PanicsOn::End, Record::TaskEnd(_)) => panic!("the subscriber panicked"),
+            (PanicsOn::Every, _) => panic!("the subscriber panicked"),
             _ => {}
         }
     }

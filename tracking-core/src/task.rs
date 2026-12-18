@@ -380,20 +380,22 @@ impl Drop for Task {
 }
 
 impl Task {
-    /// Reports the start of the task. If the subscriber panics, the task is dropped as the
-    /// panic unwinds, and ends.
+    /// Reports the start of the task. If the subscriber panics, the panic reaches the caller
+    /// and the task never started, so its end isn't reported.
     pub(crate) fn open(state: State) -> Task {
-        if state.subscriber.is_scoped() {
-            subscriber::scoped_task_started();
-        }
-        let task = Task {
-            state: Some(Arc::new(state)),
+        let state = Arc::new(state);
+        let uncount_if_unwinding = match state.subscriber.is_scoped() {
+            true => {
+                subscriber::scoped_task_started();
+                Some(ScopedTaskEnded)
+            }
+            false => None,
         };
-        if let Some(state) = &task.state {
-            let view = TaskView::new(Arc::clone(state));
-            state.subscriber.emit(&Record::TaskStart(view));
-        }
-        task
+        let view = TaskView::new(Arc::clone(&state));
+        state.subscriber.emit(&Record::TaskStart(view));
+        // The task now counts until it ends.
+        mem::forget(uncount_if_unwinding);
+        Task { state: Some(state) }
     }
 
     /// Returns a disabled task.

@@ -1,5 +1,5 @@
 use super::{has_active, set_default};
-use crate::testing::{Capture, Panicking, serial};
+use crate::testing::{Capture, PanicsOn, serial};
 use crate::{Task, TaskBuilder};
 use std::panic::{self, AssertUnwindSafe};
 use std::thread;
@@ -34,7 +34,7 @@ fn the_gate_closes_when_the_last_scoped_task_ends() {
 #[test]
 fn the_gate_closes_after_a_subscriber_panics_at_the_start_of_a_task() {
     let _serial = serial();
-    let guard = set_default(Panicking::OnStart);
+    let guard = set_default(PanicsOn::Start);
 
     let _ = panic::catch_unwind(|| TaskBuilder::new("load").start());
     drop(guard);
@@ -45,7 +45,7 @@ fn the_gate_closes_after_a_subscriber_panics_at_the_start_of_a_task() {
 #[test]
 fn the_gate_closes_after_a_subscriber_panics_at_the_end_of_a_task() {
     let _serial = serial();
-    let guard = set_default(Panicking::OnEnd);
+    let guard = set_default(PanicsOn::End);
     let task = TaskBuilder::new("load").start();
     drop(guard);
 

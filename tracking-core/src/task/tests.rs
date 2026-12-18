@@ -1,8 +1,9 @@
 use crate::record::{Record, TaskView};
-use crate::testing::{Capture, serial};
+use crate::testing::{Capture, PanicsOn, serial};
 use crate::{Subscriber, Task, TaskBuilder, Value, set_default};
 use std::collections::HashSet;
 use std::mem;
+use std::panic;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
@@ -43,6 +44,27 @@ fn a_subscriber_reads_the_attributes_of_the_task_it_is_told_was_updated() {
         *subscriber.read.lock().unwrap(),
         [Some(Value::String("a".into()))]
     );
+}
+
+#[test]
+fn a_start_the_subscriber_panics_on_returns_the_panic() {
+    let _serial = serial();
+    let _guard = set_default(PanicsOn::Every);
+
+    let started = panic::catch_unwind(|| TaskBuilder::new("load").start());
+
+    assert!(started.is_err());
+}
+
+#[test]
+fn a_start_the_subscriber_panics_on_reports_no_end() {
+    let _serial = serial();
+    let capture = Capture::default();
+    let _guard = set_default((capture.clone(), PanicsOn::Start));
+
+    let _ = panic::catch_unwind(|| TaskBuilder::new("load").start());
+
+    assert!(capture.ends().is_empty());
 }
 
 #[test]
