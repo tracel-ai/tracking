@@ -14,7 +14,12 @@ tracking-core.workspace = true
 tracking-jsonl.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tracking.workspace = true
+
+[[bench]]
+name = "term"
+harness = false
 
 [lints]
 workspace = true

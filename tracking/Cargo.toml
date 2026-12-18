@@ -22,7 +22,16 @@ tracking-core.workspace = true
 tracking-macros = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 serde.workspace = true
+
+[[bench]]
+name = "disabled"
+harness = false
+
+[[bench]]
+name = "core"
+harness = false
 
 [package.metadata.docs.rs]
 all-features = true

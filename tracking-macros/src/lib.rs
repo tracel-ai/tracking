@@ -255,16 +255,18 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
     let builder = builder(&options, name);
     let task = Ident::new("__tracking_task", Span::mixed_site());
     let ret = Ident::new("__tracking_ret", Span::mixed_site());
-    let cancel = Ident::new("__tracking_cancel", Span::mixed_site());
     let block = &function.block;
 
     let body = if !result && options.ret.is_none() {
         if is_async {
             quote! {
                 let #task = #builder.start();
-                let #cancel = ::tracking::__private::CancelOnDrop::new(&#task);
-                let #ret = ::tracking::TrackFuture::in_task(async move #block, #task).await;
-                #cancel.finish();
+                let (#ret, #task) = ::tracking::__private::instrument_future(
+                    async move #block,
+                    #task,
+                )
+                .await;
+                ::core::mem::drop(#task);
                 #ret
             }
         } else {
@@ -278,17 +280,16 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
         let annotation = output.filter(|ty| !mentions_impl(ty.to_token_stream()));
         let finish = finish(&options, (result, unwrap_ok), &task, &ret, output);
         if is_async {
-            let annotation = annotation.map(|ty| quote!(: #ty));
+            let annotation = annotation.map(|ty| quote!(: (#ty, ::tracking::Task)));
             quote! {
                 let #task = #builder.start();
-                let #cancel = ::tracking::__private::CancelOnDrop::new(&#task);
-                let #ret #annotation = ::tracking::TrackFuture::in_task(
+                let (#ret, #task) #annotation = ::tracking::__private::instrument_future(
                     async move #block,
-                    ::core::clone::Clone::clone(&#task),
+                    #task,
                 )
                 .await;
-                #cancel.finish();
                 #finish
+                ::core::mem::drop(#task);
                 #ret
             }
         } else {
@@ -308,15 +309,20 @@ fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
 
 fn builder(options: &Options, name: TokenStream2) -> TokenStream2 {
     let builder = Ident::new("__tracking_builder", Span::mixed_site());
-    let start = quote!(::tracking::task(#name));
-    let parent = options
-        .parent
-        .as_ref()
-        .map(|parent| quote_spanned!(parent.span()=> .child_of(&#parent)));
+    let start = match &options.parent {
+        Some(parent) => {
+            quote_spanned!(parent.span()=> ::tracking::__private::child_task(#name, &#parent))
+        }
+        None => quote!(::tracking::task(#name)),
+    };
     let unit = options
         .unit
         .as_ref()
         .map(|unit| quote_spanned!(unit.span()=> .unit(#unit)));
+    let attr_count = options.attrs.len();
+    let reserve = (attr_count > 0).then(
+        || quote!(let #builder = ::tracking::__private::reserve_attrs(#builder, #attr_count);),
+    );
     let attrs = options
         .attrs
         .iter()
@@ -328,13 +334,14 @@ fn builder(options: &Options, name: TokenStream2) -> TokenStream2 {
         None => quote!(#builder),
     };
     if options.attrs.is_empty() && options.total.is_none() {
-        return quote!(#start #parent #unit);
+        return quote!(#start #unit);
     }
     quote! {{
-        let #builder = #start #parent #unit;
+        let #builder = #start #unit;
         if #builder.is_disabled() {
             #builder
         } else {
+            #reserve
             let #builder = #builder #(#attrs)*;
             #enabled
         }
@@ -374,7 +381,7 @@ fn finish(
         use ::tracking::__private::{ByDebug as _, ByDisplay as _, ByType as _};
         ::tracking::__private::fail(&#task, (&&&::tracking::__private::Reason(#error)).reason());
     };
-    match (result, record) {
+    let body = match (result, record) {
         (false, Some(record)) if unwrap_ok => quote! {
             if let ::core::result::Result::Ok(#value) = &#ret {
                 #record
@@ -395,7 +402,12 @@ fn finish(
             let #value = &#ret;
             #record
         },
-        (false, None) => TokenStream2::new(),
+        (false, None) => return TokenStream2::new(),
+    };
+    quote! {
+        if !#task.is_disabled() {
+            #body
+        }
     }
 }
 

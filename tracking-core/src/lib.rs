@@ -11,6 +11,8 @@
 
 mod builder;
 mod task;
+#[cfg(test)]
+mod testing;
 
 pub mod process;
 pub mod record;
@@ -18,9 +20,8 @@ pub mod subscriber;
 pub mod value;
 
 #[doc(hidden)]
-pub mod __private {
-    pub use crate::task::inc_current;
-}
+#[path = "private.rs"]
+pub mod __private;
 
 pub use builder::{EventBuilder, MetricBuilder, OutputBuilder, TaskBuilder};
 pub use subscriber::{
@@ -28,4 +29,4 @@ pub use subscriber::{
     with_subscriber,
 };
 pub use task::{Entered, EnteredTask, Progress, Task, TaskId};
-pub use value::{Attributes, ToValue, Value};
+pub use value::{Attributes, Str, ToValue, Value};

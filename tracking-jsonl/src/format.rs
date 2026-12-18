@@ -5,6 +5,8 @@
 //! epoch, and durations are seconds. `FORMAT.md` in the repository describes the format for
 //! other languages.
 
+mod parse;
+
 use crate::json;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -18,7 +20,9 @@ pub const VERSION: u32 = 1;
 /// One line of a report.
 ///
 /// [`Display`](fmt::Display) writes it as JSON without a newline, and [`FromStr`] reads it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Its keys can come in any order, and a key that appears twice makes the line invalid.
+/// Reading a line whose `type` isn't its first key needs a JSON deserializer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Line {
@@ -37,7 +41,6 @@ pub enum Line {
     /// A task ended.
     TaskEnd(TaskEndLine),
     /// A type this version doesn't know. Writing it back writes only its type, `unknown`.
-    #[serde(other)]
     Unknown,
 }
 

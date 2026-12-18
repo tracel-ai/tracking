@@ -2,6 +2,7 @@ use crate::end::End;
 use crate::reading::Reading;
 use crate::task::{Remote, Task};
 use std::collections::HashMap;
+use std::mem;
 use tracking_core::{TaskId, Value};
 
 /// Finished children kept at each end of a task's list. The others are only counted.
@@ -39,6 +40,8 @@ pub enum Notice {
 pub struct Tree {
     nodes: HashMap<NodeId, Node>,
     roots: Vec<NodeId>,
+    /// Scratch usage: the finished children of the parent being compacted, in order.
+    finished: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -46,6 +49,8 @@ pub struct Node {
     pub task: Task,
     parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Children that are not done: open, or ended with a task under them still open.
+    open_children: usize,
     /// Finished children removed to save memory.
     pub dropped: usize,
     pub end: Option<End>,
@@ -88,10 +93,12 @@ impl Tree {
             Some(parent) => parent.children.push(id),
             None => self.roots.push(id),
         }
+        self.opened(parent);
         let node = Node {
             task,
             parent,
             children: Vec::new(),
+            open_children: 0,
             dropped: 0,
             end: None,
             metrics: Vec::new(),
@@ -115,6 +122,10 @@ impl Tree {
         if let Some(child_node) = self.nodes.get_mut(&child) {
             child_node.parent = Some(parent);
         }
+        match self.is_done(child) {
+            true => self.compact(parent),
+            false => self.opened(Some(parent)),
+        }
     }
 
     /// Removes one task. Its children become roots, and are returned.
@@ -125,6 +136,9 @@ impl Tree {
         match node.parent.and_then(|parent| self.nodes.get_mut(&parent)) {
             Some(parent) => parent.children.retain(|&child| child != task),
             None => self.roots.retain(|&root| root != task),
+        }
+        if !node.is_done() {
+            self.closed(node.parent);
         }
         for child in &node.children {
             if let Some(child) = self.nodes.get_mut(child) {
@@ -160,15 +174,18 @@ impl Tree {
     /// Returns the root of the task if it and everything under it have now ended.
     ///
     /// A task can end before its children, so a root stays in the tree until the last task
-    /// under it ends.
+    /// under it ends. A task ends once: a second end is ignored.
     pub fn end(&mut self, task: NodeId, end: End) -> Option<NodeId> {
-        self.nodes.get_mut(&task)?.end = Some(end);
-        let mut task = task;
-        while let Some(parent) = self.nodes.get(&task)?.parent {
-            self.compact(parent);
-            task = parent;
+        let node = self.nodes.get_mut(&task)?;
+        if node.end.is_some() {
+            return None;
         }
-        self.is_done(task).then_some(task)
+        node.end = Some(end);
+        if let Some(parent) = node.is_done().then_some(node.parent) {
+            self.closed(parent);
+        }
+        let root = self.root_of(task);
+        self.is_done(root).then_some(root)
     }
 
     /// Records the metric's value on the task. Returns the metric if the task isn't in the
@@ -230,16 +247,25 @@ impl Tree {
         let Some(node) = self.nodes.get(&parent) else {
             return;
         };
-        let finished: Vec<NodeId> = node
-            .children
-            .iter()
-            .copied()
-            .filter(|&child| self.is_done(child))
-            .collect();
-        if finished.len() <= 2 * KEPT_EACH_END {
-            return;
+        let mut finished = mem::take(&mut self.finished);
+        finished.clear();
+        finished.extend(
+            node.children
+                .iter()
+                .copied()
+                .filter(|&child| self.is_done(child)),
+        );
+        if finished.len() > 2 * KEPT_EACH_END {
+            self.drop_children(
+                parent,
+                &finished[KEPT_EACH_END..finished.len() - KEPT_EACH_END],
+            );
         }
-        let removed = &finished[KEPT_EACH_END..finished.len() - KEPT_EACH_END];
+        self.finished = finished;
+    }
+
+    /// Removes `removed`, children of `parent`, and counts them as dropped.
+    fn drop_children(&mut self, parent: NodeId, removed: &[NodeId]) {
         for &child in removed {
             self.remove(child);
         }
@@ -251,9 +277,41 @@ impl Tree {
 
     /// Returns `true` if the task and every task under it have ended.
     pub fn is_done(&self, task: NodeId) -> bool {
-        self.nodes.get(&task).is_some_and(|node| {
-            node.end.is_some() && node.children.iter().all(|&child| self.is_done(child))
-        })
+        self.nodes.get(&task).is_some_and(Node::is_done)
+    }
+
+    /// Counts a child of `parent` that is not done. A parent that was done is not any more,
+    /// so its own parent counts it too.
+    fn opened(&mut self, mut parent: Option<NodeId>) {
+        while let Some(node) = parent.and_then(|parent| self.nodes.get_mut(&parent)) {
+            let was_done = node.is_done();
+            node.open_children += 1;
+            if !was_done {
+                return;
+            }
+            parent = node.parent;
+        }
+    }
+
+    /// Uncounts a child of `parent` that is done or gone. A parent that is now done is
+    /// uncounted by its own parent in turn.
+    fn closed(&mut self, mut parent: Option<NodeId>) {
+        while let Some(id) = parent {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                return;
+            };
+            node.open_children = node.open_children.saturating_sub(1);
+            let next = node.is_done().then_some(node.parent);
+            self.compact(id);
+            parent = next.flatten();
+        }
+    }
+
+    fn root_of(&self, mut task: NodeId) -> NodeId {
+        while let Some(parent) = self.nodes.get(&task).and_then(|node| node.parent) {
+            task = parent;
+        }
+        task
     }
 
     /// Returns `true` if `task` is `ancestor` or below it.
@@ -282,12 +340,20 @@ impl Tree {
     }
 }
 
+impl Node {
+    /// Returns `true` if the task and every task under it have ended.
+    fn is_done(&self) -> bool {
+        self.end.is_some() && self.open_children == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NodeId, Tree};
-    use crate::end::Ended;
+    use crate::end::{End, Ended};
     use crate::reading::Reading;
     use crate::testing::{finished, node, remote};
+    use std::time::Duration;
     use tracking_core::Value;
 
     fn tree_of(tasks: &[(u64, Option<u64>)]) -> Tree {
@@ -422,6 +488,109 @@ mod tests {
     }
 
     #[test]
+    fn a_second_end_of_a_task_is_ignored() {
+        let mut tree = tree_of(&[(1, None)]);
+        tree.end(node(1), finished());
+
+        let ended = tree.end(node(1), End::unfinished(Duration::ZERO));
+
+        let outcome = tree.get(node(1)).and_then(|node| node.end.as_ref());
+        assert_eq!(
+            (ended, outcome.map(|end| &end.outcome)),
+            (None, Some(&Ended::Succeeded))
+        );
+    }
+
+    #[test]
+    fn a_child_started_under_an_ended_task_keeps_it_open() {
+        let mut tree = tree_of(&[(1, None)]);
+        tree.end(node(1), finished());
+
+        tree.start(node(2), Some(node(1)), remote("late"));
+
+        assert!(!tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn a_child_started_under_an_ended_task_keeps_its_ancestors_open() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+        tree.end(node(2), finished());
+
+        tree.start(node(3), Some(node(2)), remote("late"));
+
+        assert_eq!(tree.end(node(1), finished()), None);
+    }
+
+    #[test]
+    fn adopting_an_open_root_keeps_the_parent_open() {
+        let mut tree = tree_of(&[(1, None), (2, None)]);
+        tree.end(node(1), finished());
+
+        tree.adopt(node(2), node(1));
+
+        assert!(!tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn adopting_a_done_root_leaves_the_parent_done() {
+        let mut tree = tree_of(&[(1, None), (2, None)]);
+        tree.end(node(1), finished());
+        tree.end(node(2), finished());
+
+        tree.adopt(node(2), node(1));
+
+        assert!(tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn adopting_done_roots_counts_the_finished_children_beyond_the_first_and_last_few() {
+        let mut tree = tree_of(&[(1, None)]);
+        for child in 2..12 {
+            tree.start(node(child), None, remote("child"));
+            tree.end(node(child), finished());
+        }
+
+        for child in 2..12 {
+            tree.adopt(node(child), node(1));
+        }
+
+        let root = tree.get(node(1)).unwrap();
+        assert_eq!((root.children.len(), root.dropped), (6, 4));
+    }
+
+    #[test]
+    fn detaching_the_last_open_child_lets_the_parent_be_done() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1))]);
+        tree.end(node(1), finished());
+
+        tree.detach(node(2));
+
+        assert!(tree.is_done(node(1)));
+    }
+
+    #[test]
+    fn the_root_is_done_once_a_child_detached_while_open_ends() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+        tree.end(node(1), finished());
+        tree.end(node(2), finished());
+        tree.detach(node(2));
+
+        let ended = tree.end(node(3), finished());
+
+        assert_eq!((ended, tree.is_done(node(1))), (Some(node(3)), true));
+    }
+
+    #[test]
+    fn a_task_whose_children_are_still_open_is_not_done() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+        tree.end(node(1), finished());
+
+        tree.end(node(2), finished());
+
+        assert!(!tree.is_done(node(1)));
+    }
+
+    #[test]
     fn finished_children_beyond_the_first_and_last_few_are_only_counted() {
         let mut tree = tree_of(&[(1, None)]);
         for child in 2..12 {
@@ -457,7 +626,7 @@ mod tests {
     fn output_counts_the_outputs_of_a_name() {
         let mut tree = tree_of(&[(1, None)]);
         for _ in 0..3 {
-            tree.output(Some(node(1)), "shard", &Value::String("a".to_owned()));
+            tree.output(Some(node(1)), "shard", &Value::String("a".into()));
         }
 
         let outputs = &tree.get(node(1)).unwrap().outputs;
@@ -475,7 +644,7 @@ mod tests {
     fn output_of_a_task_that_is_not_in_the_tree_is_not_attached() {
         let mut tree = tree_of(&[(1, None)]);
 
-        assert!(!tree.output(None, "shard", &Value::String("a".to_owned())));
+        assert!(!tree.output(None, "shard", &Value::String("a".into())));
     }
 
     #[test]

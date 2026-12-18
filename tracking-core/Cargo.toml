@@ -12,11 +12,10 @@ repository.workspace = true
 [features]
 # Serialize and Deserialize for attribute values, and `value::serde` to turn any
 # `Serialize` type into a value.
-serde = ["dep:serde", "dep:serde_json"]
+serde = ["dep:serde"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

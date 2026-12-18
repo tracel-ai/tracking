@@ -106,7 +106,7 @@ fn non_finite_values() {
     assert_eq!(task.outputs[0].value.to_string(), "[1, NaN]");
     assert_eq!(
         task.attributes.get("ratio"),
-        Some(&Value::String("NaN".to_owned()))
+        Some(&Value::String("NaN".into()))
     );
     assert_eq!(report.skipped(), 0);
 }

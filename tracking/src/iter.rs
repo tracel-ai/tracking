@@ -35,7 +35,7 @@ pub trait TrackIterator: Iterator + Sized {
     /// ```
     fn track_with(self, task: TaskBuilder) -> Tracked<Self> {
         let task = task.start();
-        if task.progress().total.is_none() {
+        if !task.is_disabled() && task.progress().total.is_none() {
             if let (low, Some(high)) = self.size_hint() {
                 if low == high {
                     task.set_total(Some(low as u64));
@@ -73,6 +73,7 @@ impl<I> Tracked<I> {
         &self.task
     }
 
+    #[inline]
     fn count_pending(&mut self) {
         if self.pending {
             self.task.inc(1);
@@ -84,6 +85,7 @@ impl<I> Tracked<I> {
 impl<I: Iterator> Iterator for Tracked<I> {
     type Item = I::Item;
 
+    #[inline]
     fn next(&mut self) -> Option<I::Item> {
         self.count_pending();
         let item = self.iter.next();
@@ -93,6 +95,23 @@ impl<I: Iterator> Iterator for Tracked<I> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
+    }
+
+    #[inline]
+    fn fold<B, F>(mut self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        if self.task.is_disabled() {
+            return self.iter.fold(init, f);
+        }
+        self.count_pending();
+        let task = &self.task;
+        self.iter.fold(init, |acc, item| {
+            let acc = f(acc, item);
+            task.inc(1);
+            acc
+        })
     }
 }
 
@@ -108,3 +127,58 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Tracked<I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for Tracked<I> {}
 
 impl<I: FusedIterator> FusedIterator for Tracked<I> {}
+
+#[cfg(test)]
+mod tests {
+    use super::TrackIterator;
+    use tracking_core::record::Record;
+    use tracking_core::{Subscriber, Task, with_subscriber};
+
+    struct Ignore;
+
+    impl Subscriber for Ignore {
+        fn on_record(&self, _: &Record) {}
+    }
+
+    /// Folds `0..10` in a tracked task, after taking `taken` items with `next`. Returns the
+    /// folded items and the task.
+    fn fold_after(taken: usize) -> (Vec<u64>, Task) {
+        with_subscriber(Ignore, || {
+            let mut tracked = (0..10u64).track("numbers");
+            let task = Task::clone(tracked.task());
+            tracked.by_ref().take(taken).for_each(drop);
+            (tracked.fold(Vec::new(), push), task)
+        })
+    }
+
+    fn push(mut items: Vec<u64>, item: u64) -> Vec<u64> {
+        items.push(item);
+        items
+    }
+
+    #[test]
+    fn fold_folds_every_item() {
+        assert_eq!(fold_after(0).0, Vec::from_iter(0..10));
+    }
+
+    #[test]
+    fn fold_counts_every_item() {
+        let (_, task) = fold_after(0);
+
+        assert_eq!(task.progress().done, 10);
+    }
+
+    #[test]
+    fn fold_counts_the_item_taken_before_it() {
+        let (_, task) = fold_after(1);
+
+        assert_eq!(task.progress().done, 10);
+    }
+
+    #[test]
+    fn fold_without_a_subscriber_folds_every_item() {
+        let items = (0..10u64).track("numbers").fold(Vec::new(), push);
+
+        assert_eq!(items, Vec::from_iter(0..10));
+    }
+}
