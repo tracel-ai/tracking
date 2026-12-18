@@ -300,7 +300,7 @@ impl Tree {
             let Some(node) = self.nodes.get_mut(&id) else {
                 return;
             };
-            node.open_children -= 1;
+            node.open_children = node.open_children.saturating_sub(1);
             let next = node.is_done().then_some(node.parent);
             self.compact(id);
             parent = next.flatten();
