@@ -511,8 +511,7 @@ impl Task {
             return;
         };
         let (name, value) = (name.into(), value.to_value());
-        let attributes = &mut lock(&state.rare).attributes;
-        Arc::make_mut(attributes).set(name.clone(), value.clone());
+        Arc::make_mut(&mut lock(&state.rare).attributes).set(name.clone(), value.clone());
         let attributes = Attributes::from_one(name, value);
         state.subscriber.emit(&Record::TaskUpdate(TaskUpdate {
             task: state.id,

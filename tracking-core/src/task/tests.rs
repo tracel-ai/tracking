@@ -1,9 +1,49 @@
+use crate::record::{Record, TaskView};
 use crate::testing::{Capture, serial};
-use crate::{Task, TaskBuilder, set_default};
+use crate::{Subscriber, Task, TaskBuilder, Value, set_default};
 use std::collections::HashSet;
 use std::mem;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
+
+/// Reads the attributes of a task when told it was updated, as a subscriber that draws its
+/// tasks does.
+#[derive(Default)]
+struct ReadsAttributes {
+    views: Mutex<Vec<TaskView>>,
+    read: Mutex<Vec<Option<Value>>>,
+}
+
+impl Subscriber for ReadsAttributes {
+    fn on_record(&self, record: &Record) {
+        match record {
+            Record::TaskStart(view) => self.views.lock().unwrap().push(view.clone()),
+            Record::TaskUpdate(update) => {
+                let views = self.views.lock().unwrap();
+                let updated = views.iter().filter(|view| view.id() == update.task());
+                let read = updated.map(|view| view.attributes().get("machine").cloned());
+                self.read.lock().unwrap().extend(read);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_subscriber_reads_the_attributes_of_the_task_it_is_told_was_updated() {
+    let _serial = serial();
+    let subscriber = Arc::new(ReadsAttributes::default());
+    let _guard = set_default(Arc::clone(&subscriber));
+    let task = TaskBuilder::new("load").start();
+
+    task.set_attr("machine", "a");
+
+    assert_eq!(
+        *subscriber.read.lock().unwrap(),
+        [Some(Value::String("a".into()))]
+    );
+}
 
 #[test]
 fn a_task_whose_guard_was_forgotten_ends_once() {
