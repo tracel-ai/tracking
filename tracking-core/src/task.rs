@@ -1,7 +1,7 @@
 use crate::builder::{EventBuilder, MetricBuilder, OutputBuilder};
 use crate::process::{Origin, PARENT_ENV};
 use crate::record::{Outcome, Record, TaskEnd, TaskUpdate, TaskView};
-use crate::subscriber::{self, Dispatch, ScopedTaskEnded};
+use crate::subscriber::{self, Dispatch, ScopedTask, WeakDispatch};
 use crate::{Attributes, ToValue};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -102,6 +102,8 @@ struct Rare {
     attributes: Arc<Attributes>,
     fail_reason: Option<String>,
     message: Option<Arc<str>>,
+    /// Taken when the task ends, or when its subscriber panicked on its start.
+    scoped: Option<ScopedTask>,
 }
 
 /// A task's data, shared by its `Task` handles and by the `TaskView`s subscribers keep.
@@ -115,7 +117,7 @@ pub(crate) struct State {
     pub(crate) unit: Option<Cow<'static, str>>,
     pub(crate) started_at: SystemTime,
     pub(crate) started: Instant,
-    subscriber: Dispatch,
+    subscriber: WeakDispatch,
     handles: AtomicUsize,
     done: AtomicU64,
     total: AtomicU64,
@@ -164,7 +166,7 @@ impl State {
             unit,
             started_at: SystemTime::now(),
             started: Instant::now(),
-            subscriber,
+            subscriber: subscriber.downgrade(),
             handles: AtomicUsize::new(1),
             done: AtomicU64::new(0),
             total: AtomicU64::new(total_val),
@@ -175,6 +177,7 @@ impl State {
                 attributes: Arc::new(attributes),
                 fail_reason: None,
                 message: None,
+                scoped: ScopedTask::new(&subscriber),
             }),
         }
     }
@@ -244,10 +247,7 @@ impl State {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _uncount = match self.subscriber.is_scoped() {
-            true => Some(ScopedTaskEnded),
-            false => None,
-        };
+        let _release = ReleaseScoped(self);
         let outcome = match self.ending_kind.load(Ordering::Acquire) {
             ENDING_NONE if thread::panicking() => Outcome::Panicked,
             ENDING_NONE => Outcome::Succeeded,
@@ -258,12 +258,33 @@ impl State {
             }
             _ => Outcome::Panicked,
         };
-        self.subscriber.emit(&Record::TaskEnd(TaskEnd {
+        self.emit(&Record::TaskEnd(TaskEnd {
             task: self.id,
             outcome,
             time: SystemTime::now(),
             duration: self.started.elapsed(),
         }));
+    }
+
+    #[inline]
+    fn emit(&self, record: &Record) {
+        if let Some(dispatch) = self.subscriber.upgrade() {
+            dispatch.emit(record);
+        }
+    }
+}
+
+/// Releases the scoped subscriber of a task when dropped, even if the subscriber panics
+/// while it is told the task started or ended.
+struct ReleaseScoped<'a>(&'a State);
+
+impl Drop for ReleaseScoped<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.subscriber.is_scoped() {
+            let scoped = lock(&self.0.rare).scoped.take();
+            drop(scoped);
+        }
     }
 }
 
@@ -384,17 +405,10 @@ impl Task {
     /// and the task never started, so its end isn't reported.
     pub(crate) fn open(state: State) -> Task {
         let state = Arc::new(state);
-        let uncount_if_unwinding = match state.subscriber.is_scoped() {
-            true => {
-                subscriber::scoped_task_started();
-                Some(ScopedTaskEnded)
-            }
-            false => None,
-        };
-        let view = TaskView::new(Arc::clone(&state));
-        state.subscriber.emit(&Record::TaskStart(view));
-        // The task now counts until it ends.
-        mem::forget(uncount_if_unwinding);
+        let release_if_unwinding = ReleaseScoped(&state);
+        state.emit(&Record::TaskStart(TaskView::new(Arc::clone(&state))));
+        // The task now keeps its subscriber until it ends.
+        mem::forget(release_if_unwinding);
         Task { state: Some(state) }
     }
 
@@ -515,7 +529,7 @@ impl Task {
         let (name, value) = (name.into(), value.to_value());
         Arc::make_mut(&mut lock(&state.rare).attributes).set(name.clone(), value.clone());
         let attributes = Attributes::from_one(name, value);
-        state.subscriber.emit(&Record::TaskUpdate(TaskUpdate {
+        state.emit(&Record::TaskUpdate(TaskUpdate {
             task: state.id,
             attributes,
             time: SystemTime::now(),
@@ -637,14 +651,15 @@ impl Task {
 
     #[inline]
     pub(crate) fn dispatch(&self) -> Option<Dispatch> {
-        self.state.as_ref().map(|state| state.subscriber.clone())
+        self.state.as_ref().and_then(|state| state.dispatch())
     }
 }
 
 impl State {
+    /// Returns `None` once the task ended and its scoped subscriber was dropped.
     #[inline]
-    pub(crate) fn dispatch(&self) -> Dispatch {
-        self.subscriber.clone()
+    pub(crate) fn dispatch(&self) -> Option<Dispatch> {
+        self.subscriber.upgrade()
     }
 }
 
@@ -686,8 +701,7 @@ fn leave(task: &Task) {
         let index = entered.iter().rposition(|entry| entry.id == id)?;
         Some(entered.remove(index))
     });
-    // Drop it after the borrow ends: if it is the last reference, the subscriber is dropped,
-    // and its `Drop` may report.
+    // Drop it after the borrow ends, so that nothing its drop runs finds `ENTERED` borrowed.
     drop(removed);
 }
 

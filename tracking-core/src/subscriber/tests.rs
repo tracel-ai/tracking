@@ -2,7 +2,34 @@ use super::{has_active, set_default};
 use crate::testing::{Capture, PanicsOn, serial};
 use crate::{Task, TaskBuilder};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::thread;
+
+#[test]
+fn a_scoped_subscriber_that_keeps_views_is_dropped_after_its_guard_and_tasks() {
+    let _serial = serial();
+    let capture = Arc::new(Capture::default());
+    let kept = Arc::downgrade(&capture);
+    let guard = set_default(capture);
+    drop(TaskBuilder::new("load").start());
+
+    drop(guard);
+
+    assert!(kept.upgrade().is_none());
+}
+
+#[test]
+fn a_scoped_subscriber_that_kept_the_view_of_a_start_it_panicked_on_is_dropped() {
+    let _serial = serial();
+    let capture = Arc::new(Capture::default());
+    let kept = Arc::downgrade(&capture);
+    let guard = set_default((capture, PanicsOn::Start));
+    let _ = panic::catch_unwind(|| TaskBuilder::new("load").start());
+
+    drop(guard);
+
+    assert!(kept.upgrade().is_none());
+}
 
 #[test]
 fn a_scoped_task_keeps_the_gate_open_after_its_guard_is_dropped() {
