@@ -22,8 +22,9 @@ tracking-core.workspace = true
 tracking-macros = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait = "0.1"
 criterion.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 
 [[bench]]
 name = "disabled"

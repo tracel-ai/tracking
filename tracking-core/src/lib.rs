@@ -1,4 +1,4 @@
-//! Core types for [tracking](https://github.com/jwric/tracking): the [`Task`] handle, the
+//! Core types for [tracking](https://github.com/tracel-ai/tracking): the [`Task`] handle, the
 //! [records](record) subscribers receive, attribute [values](value) and the [`Subscriber`]
 //! trait.
 //!
@@ -9,7 +9,10 @@
 //! Two versions of `tracking` in the same build therefore report to the same subscriber and
 //! build the same tree, as long as they depend on the same version of `tracking-core`.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod builder;
+mod metric;
 mod task;
 #[cfg(test)]
 mod testing;
@@ -24,6 +27,7 @@ pub mod value;
 pub mod __private;
 
 pub use builder::{EventBuilder, MetricBuilder, OutputBuilder, TaskBuilder};
+pub use metric::MetricValue;
 pub use subscriber::{
     DefaultGuard, SetGlobalSubscriberError, Subscriber, set_default, set_global_subscriber,
     with_subscriber,

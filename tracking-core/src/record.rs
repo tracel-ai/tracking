@@ -203,6 +203,7 @@ pub enum Outcome {
     /// The task succeeded.
     Succeeded,
     /// [`Task::fail`](crate::Task::fail) was called.
+    #[non_exhaustive]
     Failed {
         /// The reason given to the first call to `fail`.
         reason: String,
@@ -216,6 +217,13 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Returns [`Outcome::Failed`] with `reason`, to compare an outcome with in a test.
+    pub fn failed(reason: impl Into<String>) -> Outcome {
+        Outcome::Failed {
+            reason: reason.into(),
+        }
+    }
+
     /// Returns `true` if the task succeeded.
     pub fn is_success(&self) -> bool {
         matches!(self, Outcome::Succeeded)
@@ -224,6 +232,7 @@ impl Outcome {
 
 /// Whether higher or lower values of a metric are better.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Better {
     /// Higher is better, like throughput or a hit rate.
     Higher,

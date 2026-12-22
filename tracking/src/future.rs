@@ -1,7 +1,9 @@
 use pin_project_lite::pin_project;
 use std::future::Future;
+use std::mem;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use tracking_core::__private::drop_unfinished;
 use tracking_core::Task;
 
 /// Runs a future inside a task.
@@ -23,9 +25,16 @@ pub trait TrackFuture: Future + Sized {
     /// Makes `task` the current task while this future is polled.
     ///
     /// The future holds a handle to the task, so the task doesn't end before the future is
-    /// dropped.
+    /// dropped. If it is dropped before it finishes, like a future that is aborted or loses a
+    /// race, and it held the task's last handle, the task ends as cancelled.
     fn in_task(self, task: Task) -> InTask<Self> {
-        InTask { future: self, task }
+        InTask {
+            future: self,
+            held: Held {
+                task,
+                finished: false,
+            },
+        }
     }
 
     /// Runs the future in the task that is current now, wherever it is polled later.
@@ -43,14 +52,30 @@ pin_project! {
     pub struct InTask<F> {
         #[pin]
         future: F,
-        task: Task,
+        // After the future, so the tasks the future holds end before this one.
+        held: Held,
+    }
+}
+
+/// The handle of a future to its task.
+#[derive(Debug)]
+struct Held {
+    task: Task,
+    finished: bool,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop_unfinished(mem::take(&mut self.task));
+        }
     }
 }
 
 impl<F> InTask<F> {
     /// Returns the task.
     pub fn task(&self) -> &Task {
-        &self.task
+        &self.held.task
     }
 }
 
@@ -59,7 +84,9 @@ impl<F: Future> Future for InTask<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.project();
-        let _entered = this.task.enter();
-        this.future.poll(cx)
+        let _entered = this.held.task.enter();
+        let polled = this.future.poll(cx);
+        this.held.finished = polled.is_ready();
+        polled
     }
 }

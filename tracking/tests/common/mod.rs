@@ -29,9 +29,7 @@ pub fn outcome(records: &[Record], task: TaskId) -> Option<Outcome> {
 }
 
 pub fn failed(reason: &str) -> Option<Outcome> {
-    Some(Outcome::Failed {
-        reason: reason.to_owned(),
-    })
+    Some(Outcome::failed(reason))
 }
 
 pub fn metrics(records: &[Record]) -> Vec<Metric> {

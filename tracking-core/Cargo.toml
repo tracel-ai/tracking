@@ -24,4 +24,4 @@ all-features = true
 workspace = true
 
 [dev-dependencies]
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }

@@ -36,8 +36,8 @@
 //! tracking::set_global_subscriber(TerminalSubscriber).unwrap();
 //! ```
 //!
-//! If no subscriber is installed, reporting does nothing, and attribute values are not
-//! even converted.
+//! If no subscriber is installed, or the one installed is `None`, reporting does nothing, and
+//! attribute values are not even converted.
 //!
 //! # What a task reports
 //!
@@ -96,16 +96,19 @@
 //!
 //! # Cost
 //!
-//! [`Task::inc`] and [`inc`] are a single atomic add, so they can be called in a hot loop.
-//! Subscribers read progress when they need it. Starting a task, or recording a metric, an
-//! event or an output, calls the subscriber on the caller's thread. The subscribers in this
-//! project only update memory or send on a channel there, and do their I/O on threads of
-//! their own.
+//! [`Task::inc`] is a single atomic add, and [`inc`] looks up the current task first, so both
+//! can be called in a hot loop. Subscribers read progress when they need it. Starting a task,
+//! or recording a metric, an event or an output, calls the subscriber on the caller's thread.
+//! `tracking-jsonl` only sends on a channel there, and writes on a thread of its own.
+//! `tracking-term` updates its tree there, and writes the finished tree of a top-level task on
+//! the thread that ends it.
 //!
 //! # tracking-core
 //!
 //! [`Task`], [`Subscriber`], [`Value`] and the [`record`] types are defined in
 //! `tracking-core` and re-exported here. Subscribers can depend on `tracking-core` alone.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[doc(hidden)]
 #[path = "private.rs"]
@@ -124,8 +127,8 @@ pub use subscriber::{
     with_subscriber,
 };
 pub use tracking_core::{
-    Attributes, Entered, EnteredTask, EventBuilder, MetricBuilder, OutputBuilder, Progress, Str,
-    Task, TaskBuilder, TaskId, ToValue, Value, process, record, value,
+    Attributes, Entered, EnteredTask, EventBuilder, MetricBuilder, MetricValue, OutputBuilder,
+    Progress, Str, Task, TaskBuilder, TaskId, ToValue, Value, process, record, value,
 };
 #[cfg(feature = "macros")]
 pub use tracking_macros::instrument;
@@ -142,7 +145,10 @@ pub fn task(name: impl Into<Cow<'static, str>>) -> TaskBuilder {
     TaskBuilder::new(name)
 }
 
-/// Adds `delta` to the steps done by the current task. It is a single atomic add.
+/// Adds `delta` to the steps done by the current task.
+///
+/// It finds the current task in a thread-local and does one atomic add. In a very hot loop,
+/// [`Task::inc`] on a handle skips the lookup.
 ///
 /// In a function marked with `#[tracking::instrument]`, this advances the function's task.
 ///

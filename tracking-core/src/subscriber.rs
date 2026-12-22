@@ -25,9 +25,26 @@ use std::sync::{Arc, OnceLock, Weak};
 /// Records made on a thread while it is inside `on_record` are dropped, and tasks started
 /// there are disabled. A subscriber can therefore call code that reports without
 /// receiving its own records.
+///
+/// # Panics
+///
+/// A panic in `on_record` reaches the code that made the record. A task reports its end when
+/// its last handle is dropped, so if that happens while the thread is already unwinding from
+/// another panic, a second one in `on_record` aborts the process. A subscriber should handle
+/// its errors rather than panic.
 pub trait Subscriber: Send + Sync + 'static {
     /// Handles a record.
     fn on_record(&self, record: &Record);
+
+    /// Returns `false` if the subscriber ignores every record. The default is `true`.
+    ///
+    /// It is called once, when the subscriber is installed. Tasks that would report to a
+    /// subscriber that isn't enabled are disabled, so they cost as little as with no
+    /// subscriber. `None` isn't enabled, and a tuple or a `Vec` is enabled if one of its
+    /// subscribers is.
+    fn enabled(&self) -> bool {
+        true
+    }
 }
 
 /// A subscriber shared by the tasks started with it.
@@ -103,18 +120,23 @@ impl Drop for Reset {
     }
 }
 
-static GLOBAL: OnceLock<&'static dyn Subscriber> = OnceLock::new();
+/// The global subscriber once one is installed, or `None` if that one isn't enabled.
+static GLOBAL: OnceLock<Option<&'static dyn Subscriber>> = OnceLock::new();
 
 /// Number of subscribers set for threads. When zero, the thread-local is not checked.
 static SCOPED: AtomicUsize = AtomicUsize::new(0);
 
-/// Count of active global subscriber (0 or 1), active scoped guards, and live tasks
-/// attached to scoped subscribers. When zero, no subscriber exists anywhere in the
-/// process and every reporting call can return without touching thread-locals.
+/// Count of enabled global subscriber (0 or 1), guards of enabled scoped subscribers, and live
+/// tasks attached to scoped subscribers. When zero, nothing in the process listens and every
+/// reporting call can return without touching thread-locals.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// The subscriber set for a thread, or `None` if that one isn't enabled. New tasks on the
+/// thread are then disabled, whatever the global subscriber.
+type Scope = Option<Dispatch>;
+
 thread_local! {
-    static LOCAL: RefCell<Option<Dispatch>> = const { RefCell::new(None) };
+    static LOCAL: RefCell<Option<Scope>> = const { RefCell::new(None) };
     static DISPATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -159,7 +181,7 @@ fn dispatching() -> bool {
 }
 
 #[inline]
-fn scoped() -> Option<Dispatch> {
+fn scoped() -> Option<Scope> {
     if SCOPED.load(Ordering::Relaxed) == 0 {
         return None;
     }
@@ -171,7 +193,7 @@ fn scoped() -> Option<Dispatch> {
 
 #[inline]
 fn global() -> Option<Dispatch> {
-    GLOBAL.get().copied().map(Dispatch::Global)
+    GLOBAL.get().copied().flatten().map(Dispatch::Global)
 }
 
 /// The subscriber for a new child of an optional parent `state` (caller already checked `has_active`).
@@ -180,9 +202,7 @@ pub(crate) fn for_child_state(parent: Option<&State>) -> Option<Dispatch> {
     if dispatching() {
         return None;
     }
-    scoped()
-        .or_else(|| parent.and_then(State::dispatch))
-        .or_else(global)
+    scoped().unwrap_or_else(|| parent.and_then(State::dispatch).or_else(global))
 }
 
 /// The subscriber for a new child of `parent`.
@@ -191,7 +211,7 @@ pub(crate) fn for_child(parent: &Task) -> Option<Dispatch> {
     if !has_active() || dispatching() {
         return None;
     }
-    scoped().or_else(|| parent.dispatch()).or_else(global)
+    scoped().unwrap_or_else(|| parent.dispatch().or_else(global))
 }
 
 /// The subscriber for a record of `state` when already known enabled.
@@ -211,8 +231,7 @@ pub(crate) fn for_record_state(state: Option<&State>) -> Option<Dispatch> {
     }
     state
         .and_then(State::dispatch)
-        .or_else(scoped)
-        .or_else(global)
+        .or_else(|| scoped().unwrap_or_else(global))
 }
 
 /// The subscriber for a record when no task is attached.
@@ -221,19 +240,23 @@ pub(crate) fn for_loose_record() -> Option<Dispatch> {
     if !has_active() || dispatching() {
         return None;
     }
-    scoped().or_else(global)
+    scoped().unwrap_or_else(global)
 }
 
 /// Sets the global subscriber.
 ///
-/// Returns an error if one is already set. Tasks started before this stay disabled.
+/// Returns an error if one is already set, even one that isn't
+/// [`enabled`](Subscriber::enabled). Tasks started before this stay disabled.
 pub fn set_global_subscriber(subscriber: impl Subscriber) -> Result<(), SetGlobalSubscriberError> {
     let mut subscriber = Some(subscriber);
     GLOBAL.get_or_init(|| {
         let subscriber = subscriber.take().unwrap();
+        if !subscriber.enabled() {
+            return None;
+        }
         let leaked: &'static dyn Subscriber = Box::leak(Box::new(subscriber));
         ACTIVE.fetch_add(1, Ordering::Release);
-        leaked
+        Some(leaked)
     });
     match subscriber {
         Some(_) => Err(SetGlobalSubscriberError(())),
@@ -257,12 +280,16 @@ pub fn set_global_subscriber(subscriber: impl Subscriber) -> Result<(), SetGloba
 /// assert!(!task.is_disabled());
 /// ```
 pub fn set_default(subscriber: impl Subscriber) -> DefaultGuard {
-    let dispatch = Dispatch::Scoped(Arc::new(subscriber));
-    let previous = LOCAL.with(|local| local.replace(Some(dispatch)));
+    let enabled = subscriber.enabled();
+    let scope = enabled.then(|| Dispatch::Scoped(Arc::new(subscriber)));
+    let previous = LOCAL.with(|local| local.replace(Some(scope)));
     SCOPED.fetch_add(1, Ordering::Relaxed);
-    ACTIVE.fetch_add(1, Ordering::Release);
+    if enabled {
+        ACTIVE.fetch_add(1, Ordering::Release);
+    }
     DefaultGuard {
         previous,
+        enabled,
         _not_send: PhantomData,
     }
 }
@@ -276,7 +303,9 @@ pub fn with_subscriber<T>(subscriber: impl Subscriber, f: impl FnOnce() -> T) ->
 /// Restores the previous subscriber of the thread when dropped. Returned by [`set_default`].
 #[must_use = "the subscriber is unset when the guard is dropped"]
 pub struct DefaultGuard {
-    previous: Option<Dispatch>,
+    previous: Option<Scope>,
+    /// Whether the guard's subscriber is counted in `ACTIVE`.
+    enabled: bool,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -291,7 +320,9 @@ impl Drop for DefaultGuard {
         let previous = self.previous.take();
         let _ = LOCAL.try_with(|local| local.replace(previous));
         SCOPED.fetch_sub(1, Ordering::Relaxed);
-        ACTIVE.fetch_sub(1, Ordering::Release);
+        if self.enabled {
+            ACTIVE.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -311,11 +342,19 @@ impl<S: Subscriber + ?Sized> Subscriber for Box<S> {
     fn on_record(&self, record: &Record) {
         (**self).on_record(record);
     }
+
+    fn enabled(&self) -> bool {
+        (**self).enabled()
+    }
 }
 
 impl<S: Subscriber + ?Sized> Subscriber for Arc<S> {
     fn on_record(&self, record: &Record) {
         (**self).on_record(record);
+    }
+
+    fn enabled(&self) -> bool {
+        (**self).enabled()
     }
 }
 
@@ -325,6 +364,10 @@ impl<S: Subscriber> Subscriber for Option<S> {
             subscriber.on_record(record);
         }
     }
+
+    fn enabled(&self) -> bool {
+        self.as_ref().is_some_and(Subscriber::enabled)
+    }
 }
 
 impl<S: Subscriber> Subscriber for Vec<S> {
@@ -332,6 +375,10 @@ impl<S: Subscriber> Subscriber for Vec<S> {
         for subscriber in self {
             subscriber.on_record(record);
         }
+    }
+
+    fn enabled(&self) -> bool {
+        self.iter().any(Subscriber::enabled)
     }
 }
 
@@ -342,6 +389,12 @@ macro_rules! impl_tuple {
                 #[allow(non_snake_case)]
                 let ($($name,)+) = self;
                 $( $name.on_record(record); )+
+            }
+
+            fn enabled(&self) -> bool {
+                #[allow(non_snake_case)]
+                let ($($name,)+) = self;
+                $( $name.enabled() )||+
             }
         }
     };

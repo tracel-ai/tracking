@@ -3,8 +3,11 @@
 mod common;
 
 use common::{attrs, block_on, failed, metrics, named, outcome, progress, started, string};
+use std::future::Future;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
+use std::time::Duration;
 use std::{panic, thread};
 use tracking::process::{Origin, PARENT_ENV};
 use tracking::record::{Better, Outcome, Record};
@@ -76,6 +79,78 @@ fn exit_keeps_task_open() {
         assert!(Task::current().is_disabled());
         assert_eq!(outcome(&capture.records(), task.id().unwrap()), None);
     });
+}
+
+#[test]
+fn a_future_dropped_unfinished_cancels_its_task() {
+    let capture = Capture::new();
+
+    with_subscriber(capture.clone(), || {
+        drop(std::future::pending::<()>().in_task(tracking::task("task").start()));
+    });
+
+    let records = capture.records();
+    let task = started(&records)[0].id();
+    assert_eq!(outcome(&records, task), Some(Outcome::Cancelled));
+}
+
+#[test]
+fn a_future_dropped_unfinished_leaves_a_task_that_has_other_handles() {
+    let capture = Capture::new();
+
+    with_subscriber(capture.clone(), || {
+        let task = tracking::task("task").start();
+        drop(std::future::pending::<()>().in_task(task.clone()));
+        drop(task);
+    });
+
+    let records = capture.records();
+    let task = started(&records)[0].id();
+    assert_eq!(outcome(&records, task), Some(Outcome::Succeeded));
+}
+
+#[test]
+fn the_tasks_of_a_dropped_future_end_before_its_own() {
+    let capture = Capture::new();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    with_subscriber(capture.clone(), || {
+        let work = async {
+            let _child = tracking::task("child").start();
+            std::future::pending::<()>().await;
+        };
+        let mut work = Box::pin(work.in_task(tracking::task("parent").start()));
+        assert!(work.as_mut().poll(&mut cx).is_pending());
+    });
+
+    let records = capture.records();
+    let parent = named(&started(&records), "parent").id();
+    assert!(matches!(records.last(), Some(Record::TaskEnd(end)) if end.task() == parent));
+}
+
+#[test]
+fn a_finished_future_succeeds() {
+    let capture = Capture::new();
+
+    with_subscriber(capture.clone(), || {
+        block_on(async {}.in_task(tracking::task("task").start()));
+    });
+
+    let records = capture.records();
+    let task = started(&records)[0].id();
+    assert_eq!(outcome(&records, task), Some(Outcome::Succeeded));
+}
+
+#[test]
+fn a_duration_without_a_unit_is_recorded_in_seconds() {
+    let capture = Capture::new();
+
+    with_subscriber(capture.clone(), || {
+        tracking::metric("latency").record(Duration::from_millis(1500));
+    });
+
+    let metric = metrics(&capture.records()).remove(0);
+    assert_eq!((metric.value(), metric.unit()), (1.5, Some("s")));
 }
 
 #[test]

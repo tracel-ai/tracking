@@ -230,7 +230,7 @@ fn metric_text(metric: &Reading) -> String {
     match metric.better {
         Some(Better::Higher) => text.push_str(" ↑"),
         Some(Better::Lower) => text.push_str(" ↓"),
-        None => {}
+        _ => {}
     }
     text
 }
