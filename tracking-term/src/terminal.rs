@@ -7,7 +7,10 @@ use tracking_core::record::Record;
 
 /// A subscriber that shows the task tree on stderr.
 ///
-/// Clones share the same output.
+/// Clones share the same output, so a program can install one and keep another.
+///
+/// While tasks are drawn, anything else written to the terminal is lost: the next redraw
+/// erases it. Write through [`suspend`](TerminalSubscriber::suspend) to keep it.
 #[derive(Clone)]
 pub struct TerminalSubscriber {
     surface: Arc<Surface>,
@@ -25,6 +28,27 @@ impl TerminalSubscriber {
             Surface::spawn_redraw(&subscriber.surface);
         }
         subscriber
+    }
+
+    /// Calls `f` with the tasks off the terminal, so that what it prints stays above them.
+    ///
+    /// `f` can write to stdout and stderr as usual, run a child process that does, or ask a
+    /// question. End the last line with a newline, or the tasks are drawn over it. They are
+    /// drawn again when `f` returns, and keep reporting in the meantime. Without a terminal to
+    /// draw on, this only calls `f`.
+    ///
+    /// ```
+    /// use tracking_term::TerminalSubscriber;
+    ///
+    /// let terminal = TerminalSubscriber::stderr();
+    /// tracking::set_global_subscriber(terminal.clone()).unwrap();
+    ///
+    /// let _import = tracking::task("import").entered();
+    /// terminal.suspend(|| println!("reading users.csv"));
+    /// ```
+    pub fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _suspended = self.surface.suspend();
+        f()
     }
 
     fn new(out: Box<dyn io::Write + Send>, live: bool) -> TerminalSubscriber {
@@ -118,5 +142,43 @@ mod tests {
         });
 
         assert_eq!(untimed(&drawn), "train  … T");
+    }
+
+    #[test]
+    fn a_suspended_call_runs_with_the_tasks_erased() {
+        let (subscriber, out) = subscriber(true);
+
+        let written = tracking::with_subscriber(subscriber.clone(), || {
+            let _task = tracking::task("train").entered();
+            subscriber.surface.write();
+            out.take();
+            subscriber.suspend(|| out.take())
+        });
+
+        assert_eq!(written, b"\x1b[1A\r\x1b[J");
+    }
+
+    #[test]
+    fn the_tasks_are_drawn_again_after_a_suspended_call() {
+        let (subscriber, out) = subscriber(true);
+
+        let written = tracking::with_subscriber(subscriber.clone(), || {
+            let _task = tracking::task("train").entered();
+            subscriber.suspend(|| ());
+            out.take_plain()
+        });
+
+        assert_eq!(untimed(&written), "train  … T");
+    }
+
+    #[test]
+    fn a_task_can_end_in_a_suspended_call() {
+        let (subscriber, out) = subscriber(true);
+
+        tracking::with_subscriber(subscriber.clone(), || {
+            subscriber.suspend(|| drop(tracking::task("train").start()));
+        });
+
+        assert_eq!(untimed(&out.take_plain()), "train  ✓ T");
     }
 }

@@ -32,6 +32,13 @@ impl Surface {
         self.flush(Screen::finish);
     }
 
+    /// Erases the frame, and draws it again once the guard is dropped. No lock is held in
+    /// between.
+    pub fn suspend(&self) -> Suspended<'_> {
+        self.flush(Screen::suspend);
+        Suspended(self)
+    }
+
     /// Takes the text from the screen under its lock, then writes it with only the output's
     /// lock held.
     fn flush(&self, text: impl FnOnce(&mut Screen) -> Vec<u8>) {
@@ -57,6 +64,15 @@ impl Surface {
         let _ = thread::Builder::new()
             .name("tracking-term".to_owned())
             .spawn(redraw);
+    }
+}
+
+/// Keeps the frame of a [`Surface`] off the terminal until dropped.
+pub struct Suspended<'a>(&'a Surface);
+
+impl Drop for Suspended<'_> {
+    fn drop(&mut self) {
+        self.0.flush(Screen::resume);
     }
 }
 
