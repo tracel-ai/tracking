@@ -49,7 +49,7 @@ fn run_job(report: &Path) {
         .unwrap();
     tracking::with_subscriber(jsonl, || {
         let release = tracking::task("release").entered();
-        guard.flush();
+        guard.flush().unwrap();
         let mut child = Command::new(env::current_exe().unwrap());
         child.args(["--exact", THIS_TEST, "--test-threads=1"]);
         child.env(CHILD_REPORT_ENV, report);

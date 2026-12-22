@@ -25,6 +25,8 @@ pub struct Screen {
     sources: Sources,
     /// Whether to draw the open tasks.
     live: bool,
+    /// How many callers are writing to the terminal themselves. No frame is drawn meanwhile.
+    suspended: usize,
     /// Lines in the last frame, erased before the next one.
     frame_lines: usize,
     /// Whole lines to print above the next frame.
@@ -41,6 +43,7 @@ impl Screen {
             tree: Tree::default(),
             sources: Sources::default(),
             live,
+            suspended: 0,
             frame_lines: 0,
             pending: Vec::new(),
             held: [Vec::new(), Vec::new()],
@@ -90,11 +93,25 @@ impl Screen {
         !self.pending.is_empty()
     }
 
+    /// Draws no frame until [`resume`](Screen::resume) is called as many times. Returns the
+    /// text that erases the last one, with the pending text.
+    pub fn suspend(&mut self) -> Vec<u8> {
+        self.suspended += 1;
+        self.draw()
+    }
+
+    /// Ends one [`suspend`](Screen::suspend). Returns the text that draws the frame again.
+    pub fn resume(&mut self) -> Vec<u8> {
+        self.suspended -= 1;
+        self.draw()
+    }
+
     /// Returns the text that replaces the last frame with the pending text and a new frame.
     pub fn draw(&mut self) -> Vec<u8> {
         let mut text = self.erase();
         text.append(&mut self.pending);
-        let frame = if self.live { self.frame() } else { Vec::new() };
+        let drawn = self.live && self.suspended == 0;
+        let frame = if drawn { self.frame() } else { Vec::new() };
         if !frame.is_empty() {
             self.frame_lines = frame.len();
             // Turn off line wrapping so each line takes exactly one row.
@@ -310,6 +327,50 @@ mod tests {
         let text = screen.draw();
 
         assert!(text.starts_with(b"\x1b[1A\r\x1b[J"));
+    }
+
+    #[test]
+    fn suspend_erases_the_frame() {
+        let mut screen = with_open_task(true);
+        screen.draw();
+
+        assert_eq!(screen.suspend(), b"\x1b[1A\r\x1b[J");
+    }
+
+    #[test]
+    fn no_frame_is_drawn_while_suspended() {
+        let mut screen = with_open_task(true);
+        screen.suspend();
+
+        assert_eq!(screen.draw(), b"");
+    }
+
+    #[test]
+    fn an_ended_root_is_printed_while_suspended() {
+        let mut screen = with_open_task(true);
+        screen.suspend();
+        screen.push("job", &testing::end("a.1"));
+
+        assert!(drawn(&mut screen).contains("build"));
+    }
+
+    #[test]
+    fn resume_draws_the_frame_again() {
+        let mut screen = with_open_task(true);
+        screen.suspend();
+
+        let text = plain(&screen.resume());
+
+        assert!(text.contains("build"));
+    }
+
+    #[test]
+    fn the_frame_waits_for_everyone_who_suspended_it() {
+        let mut screen = with_open_task(true);
+        screen.suspend();
+        screen.suspend();
+
+        assert_eq!(screen.resume(), b"");
     }
 
     #[test]

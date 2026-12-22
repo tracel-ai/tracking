@@ -25,15 +25,40 @@ Every pull request and every push to `main` runs:
   macros, typos, and the docs with warnings denied;
 - the unit, integration and documentation tests, with and without `serde`;
 - `cargo check` on Rust 1.85, the minimum supported version;
+- `cargo check` for Windows, macOS and `wasm32-unknown-unknown`;
 - `cargo publish --workspace --dry-run`, which packages every crate and builds it against the
   others as packaged.
 
+## Versions
+
+The global subscriber and the current task live in `tracking-core`. Cargo builds two minor
+versions of it into one program as two crates, each with its own subscriber and its own current
+task: a library on one reports to nobody when the program installed its subscriber on the other,
+and neither sees the tasks of the other.
+
+From the first release on, the minor version of `tracking-core` therefore rises only when
+`tracking-core` itself breaks, whatever the other crates do. A breaking change to another crate
+raises the minor version of that crate, and of the crates that expose its types, and leaves
+`tracking-core` where it is. Every other crate but `tracking-macros` exposes types of
+`tracking-core`, so when the core breaks, they all do.
+
+All crates share one version today, set in the workspace `Cargo.toml`. That holds until a crate
+other than the core breaks. Before their versions may differ, the release process needs:
+
+- a `version` of its own in the `Cargo.toml` of each crate, and the same versions in
+  `[workspace.dependencies]`. `cargo xtask bump` raises every crate at once, so the versions are
+  then set by hand or with `cargo set-version -p`;
+- a release workflow that doesn't compare each crate to the tag: every job fails today if the
+  crate's version isn't the tag's. The `publish-crate` workflow takes `tag-validation: false` for
+  this. It already skips a crate whose version is on crates.io;
+- a tag that names the release and not the version of every crate, such as the version of
+  `tracking`, and the version of each crate in the changelog entry.
+
 ## Releasing
 
-All crates share one version, set in the workspace `Cargo.toml`.
-
-1. Bump it on a branch with `cargo xtask bump patch` (or `minor`, `major`), and merge the pull
-   request once CI passes.
+1. On a branch, bump the version with `cargo xtask bump patch` (or `minor`, `major`), add the
+   release and its date to [CHANGELOG.md](CHANGELOG.md), and merge the pull request once CI
+   passes.
 2. Tag the merge commit and push the tag:
 
    ```sh

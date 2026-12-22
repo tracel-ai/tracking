@@ -1,4 +1,5 @@
 use crate::format::{Line, ProcessLine, TaskStartLine, VERSION};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
 /// What the process lines of a report say, for reading the lines that follow them.
@@ -8,12 +9,12 @@ use std::collections::{HashMap, HashSet};
 /// skip and link tasks the way a report does.
 ///
 /// ```
-/// use tracking_jsonl::{Processes, Read};
+/// use tracking_jsonl::{Processes, ReadLine};
 /// use tracking_jsonl::format::Line;
 ///
 /// let mut processes = Processes::new();
 /// processes.read(r#"{"type":"process","version":1,"origin":"b","pid":7,"parent":"a.1","time":0}"#);
-/// let Read::Line(Line::TaskStart(start)) =
+/// let ReadLine::Line(Line::TaskStart(start)) =
 ///     processes.read(r#"{"type":"task_start","task":"b.1","name":"upload","time":1}"#)
 /// else {
 ///     unreachable!()
@@ -28,15 +29,25 @@ pub struct Processes {
     newer: HashSet<String>,
 }
 
+/// The keys that say which process wrote a line. Every version of the format keeps them.
+#[derive(Deserialize)]
+struct Header {
+    r#type: String,
+    version: Option<u32>,
+    origin: Option<String>,
+    task: Option<String>,
+}
+
 /// What reading a line of a report gave.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub enum Read {
+pub enum ReadLine {
     /// The line is blank.
     Blank,
-    /// The line can't be parsed, or belongs to a process writing a newer version of the
-    /// format.
-    Skipped,
+    /// The line can't be parsed, like a line cut short by a killed process.
+    Invalid,
+    /// The line belongs to a process writing a newer version of the format.
+    Newer,
     /// The line, which is a process line already taken in.
     Line(Line),
 }
@@ -52,23 +63,38 @@ impl Processes {
     /// A process line is taken in, and returned. A line of a process that writes a newer
     /// version of the format is skipped, even if the newer version changed its process line so
     /// it no longer parses.
-    pub fn read(&mut self, text: &str) -> Read {
+    pub fn read(&mut self, text: &str) -> ReadLine {
         if text.trim().is_empty() {
-            return Read::Blank;
+            return ReadLine::Blank;
         }
         let Ok(line) = text.parse::<Line>() else {
-            if let Some(origin) = newer_process(text) {
-                self.newer.insert(origin);
-            }
-            return Read::Skipped;
+            return match self.is_newer(text) {
+                true => ReadLine::Newer,
+                false => ReadLine::Invalid,
+            };
         };
         if written_by(&line).is_some_and(|written_by| self.newer.contains(written_by)) {
-            return Read::Skipped;
+            return ReadLine::Newer;
         }
         if let Line::Process(process) = &line {
             self.take_in(process);
         }
-        Read::Line(line)
+        ReadLine::Line(line)
+    }
+
+    /// Returns `true` if a line that can't be parsed belongs to a process writing a newer
+    /// version of the format, which may have changed it.
+    fn is_newer(&mut self, text: &str) -> bool {
+        let Ok(header) = serde_json::from_str::<Header>(text) else {
+            return false;
+        };
+        let Some(origin) = loose_origin(&header.task, &header.origin) else {
+            return false;
+        };
+        if header.r#type == "process" && header.version.is_some_and(|version| version > VERSION) {
+            self.newer.insert(origin.to_owned());
+        }
+        self.newer.contains(origin)
     }
 
     fn take_in(&mut self, process: &ProcessLine) {
@@ -115,18 +141,6 @@ fn loose_origin<'a>(task: &'a Option<String>, own: &'a Option<String>) -> Option
     }
 }
 
-/// The origin of a process line that is newer than this reader, read leniently.
-fn newer_process(text: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        r#type: String,
-        version: u32,
-        origin: String,
-    }
-    let header: Header = serde_json::from_str(text).ok()?;
-    (header.r#type == "process" && header.version > VERSION).then_some(header.origin)
-}
-
 /// The origin of a global task id: everything before the first `.`.
 fn origin(task: &str) -> &str {
     task.split_once('.').map_or(task, |(origin, _)| origin)
@@ -134,7 +148,7 @@ fn origin(task: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Processes, Read};
+    use super::{Processes, ReadLine};
     use crate::format::Line;
 
     const NEWER: &str = r#"{"type":"process","version":2,"origin":"z","pid":1,"time":0}"#;
@@ -148,7 +162,7 @@ mod tests {
     }
 
     fn parent_of(processes: &mut Processes, text: &str) -> Option<String> {
-        let Read::Line(Line::TaskStart(start)) = processes.read(text) else {
+        let ReadLine::Line(Line::TaskStart(start)) = processes.read(text) else {
             unreachable!()
         };
         processes.parent_of(&start)
@@ -156,45 +170,55 @@ mod tests {
 
     #[test]
     fn a_blank_line_is_blank() {
-        assert_eq!(Processes::new().read("  "), Read::Blank);
+        assert_eq!(Processes::new().read("  "), ReadLine::Blank);
     }
 
     #[test]
-    fn a_line_that_cannot_be_parsed_is_skipped() {
-        assert_eq!(Processes::new().read("not json"), Read::Skipped);
+    fn a_line_that_cannot_be_parsed_is_invalid() {
+        assert_eq!(Processes::new().read("not json"), ReadLine::Invalid);
     }
 
     #[test]
     fn a_process_line_is_returned() {
         let read = Processes::new().read(CHILD);
 
-        assert_eq!(read, Read::Line(CHILD.parse().unwrap()));
+        assert_eq!(read, ReadLine::Line(CHILD.parse().unwrap()));
     }
 
     #[test]
-    fn a_task_line_of_a_process_with_a_newer_format_is_skipped() {
+    fn a_task_line_of_a_process_with_a_newer_format_is_newer() {
         let mut processes = Processes::new();
         processes.read(NEWER);
 
-        assert_eq!(processes.read(&start("z.1", None)), Read::Skipped);
+        assert_eq!(processes.read(&start("z.1", None)), ReadLine::Newer);
     }
 
     #[test]
-    fn a_task_line_of_a_process_whose_newer_line_cannot_be_parsed_is_skipped() {
+    fn a_task_line_of_a_process_whose_newer_line_cannot_be_parsed_is_newer() {
         let mut processes = Processes::new();
         processes.read(NEWER_UNREADABLE);
 
-        assert_eq!(processes.read(&start("z.1", None)), Read::Skipped);
+        assert_eq!(processes.read(&start("z.1", None)), ReadLine::Newer);
     }
 
     #[test]
-    fn a_task_line_of_another_process_is_not_skipped() {
+    fn a_line_that_a_newer_format_changed_is_newer() {
+        let mut processes = Processes::new();
+        processes.read(NEWER);
+
+        let read = processes.read(r#"{"type":"task_start","task":"z.1","title":"t"}"#);
+
+        assert_eq!(read, ReadLine::Newer);
+    }
+
+    #[test]
+    fn a_task_line_of_another_process_is_read() {
         let mut processes = Processes::new();
         processes.read(NEWER);
 
         let read = processes.read(&start("a.1", None));
 
-        assert!(matches!(read, Read::Line(_)));
+        assert!(matches!(read, ReadLine::Line(_)));
     }
 
     #[test]

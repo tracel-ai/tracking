@@ -1,6 +1,6 @@
 use crate::end::Ended;
 use crate::reading::Reading;
-use crate::tree::{KEPT_EACH_END, Node, NodeId, Tree};
+use crate::tree::{KEPT_EACH_END, KEPT_WITH_FAILURES, Node, NodeId, Tree};
 use std::fmt::Write as _;
 use std::time::Duration;
 use tracking_core::record::Better;
@@ -48,7 +48,7 @@ fn task(lines: &mut Vec<String>, tree: &Tree, id: NodeId, mode: Mode, branch: &s
     lines.push(format!("{branch}{}", label(node)));
     let entries = match mode {
         Mode::Live => live_entries(tree, node),
-        Mode::Final => final_entries(node),
+        Mode::Final => final_entries(tree, node),
     };
     let count = entries.len();
     for (index, entry) in entries.into_iter().enumerate() {
@@ -81,9 +81,6 @@ fn live_entries(tree: &Tree, node: &Node) -> Vec<Entry> {
     let hidden = hidden_kept + node.dropped;
 
     let mut entries = Vec::new();
-    if hidden > 0 {
-        entries.push(Entry::LeftOut(format!("✓ {hidden} done")));
-    }
     let mut finished_seen = 0;
     for &child in &node.children {
         if is_finished(child) {
@@ -94,11 +91,19 @@ fn live_entries(tree: &Tree, node: &Node) -> Vec<Entry> {
         }
         entries.push(Entry::Task(child));
     }
+    if hidden > 0 {
+        let left_out = match failures_left_out(tree, node, &entries) {
+            0 => format!("✓ {hidden} done"),
+            failures => format!("✗ {hidden} done, {failures} with failures"),
+        };
+        entries.insert(0, Entry::LeftOut(left_out));
+    }
     entries
 }
 
-/// Every child, or the first and last few and a count of the rest.
-fn final_entries(node: &Node) -> Vec<Entry> {
+/// Every child, or the first and last few with a count of the rest between them. The first
+/// few children with failures are shown after the count.
+fn final_entries(tree: &Tree, node: &Node) -> Vec<Entry> {
     let children = &node.children;
     if node.dropped == 0 && children.len() <= FOLD_ABOVE {
         return children.iter().map(|&child| Entry::Task(child)).collect();
@@ -106,12 +111,30 @@ fn final_entries(node: &Node) -> Vec<Entry> {
     let kept = KEPT_EACH_END.min(children.len() / 2);
     let head = &children[..kept];
     let tail = &children[children.len() - kept..];
-    let left_out = children.len() + node.dropped - 2 * kept;
+    let with_failures = children[kept..children.len() - kept]
+        .iter()
+        .filter(|&&child| tree.has_failures(child))
+        .take(KEPT_WITH_FAILURES);
 
-    let mut entries: Vec<Entry> = head.iter().map(|&child| Entry::Task(child)).collect();
-    entries.push(Entry::LeftOut(format!("… {left_out} more")));
-    entries.extend(tail.iter().map(|&child| Entry::Task(child)));
+    let shown = head.iter().chain(with_failures).chain(tail);
+    let mut entries: Vec<Entry> = shown.map(|&child| Entry::Task(child)).collect();
+    let left_out = children.len() + node.dropped - entries.len();
+    if left_out > 0 {
+        let left_out = match failures_left_out(tree, node, &entries) {
+            0 => format!("… {left_out} more"),
+            failures => format!("… {left_out} more, {failures} with failures"),
+        };
+        entries.insert(kept, Entry::LeftOut(left_out));
+    }
     entries
+}
+
+/// How many of the children that are not in `shown` have failures.
+fn failures_left_out(tree: &Tree, node: &Node, shown: &[Entry]) -> usize {
+    let shown = shown
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Task(child) if tree.has_failures(*child)));
+    node.failed_children.saturating_sub(shown.count())
 }
 
 /// `file name=users.csv  ✓ 1.20s  ████████░░░░ 40/40  rows=1200  1 event  → table=users`
@@ -269,7 +292,9 @@ mod tests {
     use super::{Mode, number};
     use crate::end::{End, Ended};
     use crate::reading::Reading;
-    use crate::testing::{finished, lines, node, remote, task_of, tree_of, update, update_task};
+    use crate::testing::{
+        failed, finished, lines, node, remote, task_of, tree_of, update, update_task,
+    };
     use crate::tree::Tree;
     use std::time::Duration;
     use tracking_core::Value;
@@ -362,6 +387,68 @@ mod tests {
                 "├─ shard-18  ✓ T",
                 "└─ shard-19  ✓ T",
             ]
+        );
+    }
+
+    /// A task whose children `0..count` ended, those in `failing` with a failure.
+    fn tree_with_failures(count: u64, failing: impl Fn(u64) -> bool) -> Tree {
+        let mut tree = tree_of(&[(1, None, "job")]);
+        for index in 0..count {
+            let end = if failing(index) { failed() } else { finished() };
+            tree.start(
+                node(2 + index),
+                Some(node(1)),
+                remote(&format!("shard-{index}")),
+            );
+            tree.end(node(2 + index), end);
+        }
+        tree
+    }
+
+    #[test]
+    fn a_final_tree_shows_the_child_that_failed_among_those_it_leaves_out() {
+        let tree = tree_with_failures(20, |index| index == 9);
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Final),
+            [
+                "job  … T",
+                "├─ shard-0  ✓ T",
+                "├─ shard-1  ✓ T",
+                "├─ shard-2  ✓ T",
+                "├─ … 13 more",
+                "├─ shard-9  ✗ T (no disk)",
+                "├─ shard-17  ✓ T",
+                "├─ shard-18  ✓ T",
+                "└─ shard-19  ✓ T",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_final_tree_counts_the_failures_it_leaves_out() {
+        let tree = tree_with_failures(100, |index| index % 2 == 1);
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Final)[4],
+            "├─ … 86 more, 39 with failures"
+        );
+    }
+
+    #[test]
+    fn a_final_tree_with_nothing_left_out_has_no_count() {
+        let tree = tree_with_failures(10, |_| true);
+
+        assert_eq!(lines(&tree, node(1), Mode::Final).len(), 11);
+    }
+
+    #[test]
+    fn the_live_tree_counts_the_failures_among_the_children_it_hides() {
+        let tree = tree_with_failures(20, |index| index == 9);
+
+        assert_eq!(
+            lines(&tree, node(1), Mode::Live)[1],
+            "├─ ✗ 18 done, 1 with failures"
         );
     }
 

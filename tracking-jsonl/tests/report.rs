@@ -127,6 +127,7 @@ fn newer_version_is_skipped() {
     ];
     let report = report(&lines);
     assert_eq!((roots(&report), report.skipped()), (vec!["a.1"], 1));
+    assert_eq!(report.skipped_newer(), 1);
 }
 
 #[test]
@@ -187,6 +188,7 @@ fn torn_line_is_skipped() {
     let torn = r#"{"type":"task_start","task":"a.2","na"#;
     let report = report(&[start("a.1", None, "whole"), torn.to_owned()]);
     assert_eq!((report.len(), report.skipped()), (1, 1));
+    assert_eq!(report.skipped_newer(), 0);
 }
 
 #[test]
@@ -289,4 +291,92 @@ fn display_folds_many_children() {
     assert!(!text.contains("candidate-4 "), "{text}");
     assert!(text.contains("├─ … 6 more"), "{text}");
     assert!(text.contains("└─ candidate-12 "), "{text}");
+}
+
+#[test]
+fn a_line_cut_inside_a_character_is_skipped() {
+    let cut = "{\"type\":\"task_start\",\"task\":\"a.2\",\"name\":\"é".as_bytes();
+    let mut bytes = cut[..cut.len() - 1].to_vec();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(start("a.1", None, "whole").as_bytes());
+
+    let report = Report::from_reader(bytes.as_slice()).unwrap();
+
+    assert_eq!((roots(&report), report.skipped()), (vec!["a.1"], 1));
+}
+
+/// The lines of a task whose children `a.1` to `a.<count>` ended, those in `failing` with a
+/// failure.
+fn with_children(count: u64, failing: impl Fn(u64) -> bool) -> Vec<String> {
+    let mut lines = vec![start("a.0", None, "job")];
+    for index in 1..=count {
+        let id = format!("a.{index}");
+        lines.push(start(&id, Some("a.0"), &format!("shard-{index}")));
+        lines.push(match failing(index) {
+            true => failure(&id),
+            false => end(&id, 1.0),
+        });
+    }
+    lines
+}
+
+fn failure(id: &str) -> String {
+    format!(
+        r#"{{"type":"task_end","task":"{id}","outcome":"failed","reason":"disk full","time":1}}"#
+    )
+}
+
+#[test]
+fn display_shows_the_child_that_failed_among_those_it_folds() {
+    let lines = with_children(20, |index| index == 10);
+
+    let text = report(&lines).to_string();
+
+    let expected = "\
+job  running
+├─ shard-1  ✓ 1.00s
+├─ shard-2  ✓ 1.00s
+├─ shard-3  ✓ 1.00s
+├─ … 13 more
+├─ shard-10  ✗ 1.00s (disk full)
+├─ shard-18  ✓ 1.00s
+├─ shard-19  ✓ 1.00s
+└─ shard-20  ✓ 1.00s
+";
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn display_shows_a_folded_child_with_a_failure_under_it() {
+    let mut lines = with_children(20, |_| false);
+    lines.push(start("b.1", Some("a.10"), "write"));
+    lines.push(failure("b.1"));
+
+    let text = report(&lines).to_string();
+
+    assert!(
+        text.contains("├─ shard-10  ✓ 1.00s\n│  └─ write  ✗"),
+        "{text}"
+    );
+}
+
+#[test]
+fn display_counts_the_failures_it_folds() {
+    let lines = with_children(100, |index| index % 2 == 0);
+
+    let text = report(&lines).to_string();
+
+    assert!(text.contains("├─ … 86 more, 39 with failures\n"), "{text}");
+}
+
+#[test]
+fn an_attribute_nested_as_deep_as_the_format_allows_is_read() {
+    let nested = format!("{}1{}", "[".repeat(125), "]".repeat(125));
+    let line = format!(
+        r#"{{"type":"event","origin":"a","name":"deep","attributes":{{"k":{nested}}},"time":0}}"#
+    );
+
+    let report = report(&[line]);
+
+    assert_eq!((report.loose_events().len(), report.skipped()), (1, 0));
 }

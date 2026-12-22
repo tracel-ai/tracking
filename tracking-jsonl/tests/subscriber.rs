@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 use tracking::{Value, with_subscriber};
-use tracking_jsonl::format::{Better, Outcome};
+use tracking_jsonl::format::{Better, Line, Outcome};
 use tracking_jsonl::{JsonlSubscriber, Report};
 
 /// Longer than the writer's default flush interval.
@@ -59,7 +59,7 @@ fn round_trip() {
             .attr("rows", 6000)
             .record();
     });
-    guard.flush();
+    guard.flush().unwrap();
 
     let report = file.report();
     let import = report.roots().next().unwrap();
@@ -96,7 +96,7 @@ fn non_finite_values() {
         tracking::metric("ratio").record(f64::INFINITY);
         tracking::output("ratios", [1.0, f64::NAN]).record();
     });
-    guard.flush();
+    guard.flush().unwrap();
 
     let report = file.report();
     let task = report.roots().next().unwrap();
@@ -120,7 +120,7 @@ fn unit_and_message() {
         download.inc(1024);
         download.set_message("shard 1 of 4");
     });
-    guard.flush();
+    guard.flush().unwrap();
 
     let report = file.report();
     let download = report.roots().next().unwrap();
@@ -141,7 +141,7 @@ fn updated_attributes() {
             .entered();
         train.set_attr("best", 7);
     });
-    guard.flush();
+    guard.flush().unwrap();
 
     let train = file.report().tasks().next().unwrap().clone();
     let attributes: Vec<String> = train
@@ -163,7 +163,7 @@ fn flush_manually() {
         thread::sleep(WRITER_PERIOD_PASSED);
         assert_eq!(file.text(), "");
     });
-    guard.flush();
+    guard.flush().unwrap();
 
     let report = file.report();
     let matmul = report.roots().next().unwrap();
@@ -182,7 +182,7 @@ fn progress_reset() {
     with_subscriber(jsonl, || {
         let task = tracking::task("retry").entered();
         task.inc(5);
-        guard.flush();
+        guard.flush().unwrap();
         task.set_done(0);
     });
     drop(guard);
@@ -204,4 +204,36 @@ fn progress_while_running() {
         assert!(download.end.is_none());
         assert_eq!(download.done, 4);
     });
+}
+
+#[test]
+fn the_last_progress_has_the_time_of_the_end() {
+    let file = TempReport::new("last-progress");
+    let (jsonl, guard) = JsonlSubscriber::append(&file.0).unwrap();
+    with_subscriber(jsonl, || {
+        tracking::task("load").entered().inc(1);
+    });
+    drop(guard);
+
+    let text = file.text();
+    let times: Vec<f64> = text
+        .lines()
+        .filter_map(|line| match line.parse().unwrap() {
+            Line::TaskUpdate(update) => Some(update.time),
+            Line::TaskEnd(end) => Some(end.time),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(times[0], times[1]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn flush_returns_the_error_of_a_full_disk() {
+    let (jsonl, guard) = JsonlSubscriber::append("/dev/full").unwrap();
+    with_subscriber(jsonl, || tracking::metric("rows").record(1.0));
+
+    let flushed = guard.flush();
+
+    assert_eq!(flushed.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
 }

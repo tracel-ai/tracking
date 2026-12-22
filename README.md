@@ -1,5 +1,9 @@
 # tracking
 
+[![crates.io](https://img.shields.io/crates/v/tracking.svg)](https://crates.io/crates/tracking)
+[![docs.rs](https://img.shields.io/docsrs/tracking)](https://docs.rs/tracking)
+[![CI](https://github.com/tracel-ai/tracking/actions/workflows/ci.yml/badge.svg)](https://github.com/tracel-ai/tracking/actions/workflows/ci.yml)
+
 Report what a program is doing as a tree of tasks: their progress, the numbers measured
 while they run, what happened along the way, what they produced, and how they ended.
 
@@ -34,12 +38,34 @@ recorded as a metric.
 
 Libraries report through `tracking`, and the program decides where the reports go by
 installing a subscriber, like with `log` or `tracing`. If no subscriber is installed,
-nothing is recorded, and attribute values are not even computed.
+nothing is recorded, and attribute values are not even converted.
 
 ```rust
+use tracking_jsonl::JsonlSubscriber;
+use tracking_term::TerminalSubscriber;
+
 let (jsonl, _guard) = JsonlSubscriber::from_env()?.unzip();
 tracking::set_global_subscriber((TerminalSubscriber::stderr(), jsonl))?;
 ```
+
+This program shows its tasks in the terminal, and also writes them to a file when the
+`TRACKING_REPORT` environment variable holds a path.
+
+## Installation
+
+A library only needs `tracking`. A program also needs a subscriber, or several:
+
+```toml
+[dependencies]
+tracking = "0.2"
+tracking-term = "0.2"  # shows the tasks in the terminal
+tracking-jsonl = "0.2" # writes them to a file, and reads it back
+```
+
+The `macros` feature of `tracking`, on by default, provides `#[tracking::instrument]`. The
+`serde` feature turns any `Serialize` type into an attribute.
+
+The crates need Rust 1.85 or later.
 
 ## The model
 
@@ -57,15 +83,16 @@ tracking::set_global_subscriber((TerminalSubscriber::stderr(), jsonl))?;
 
 | Crate | |
 | --- | --- |
-| [`tracking`](tracking) | The API for reporting. Programs and libraries depend on this. |
-| [`tracking-core`](tracking-core) | The task handle, the records, attribute values and the `Subscriber` trait. Subscribers depend on this. |
-| [`tracking-macros`](tracking-macros) | The `#[instrument]` attribute. `tracking` re-exports it. |
-| [`tracking-term`](tracking-term) | Shows the tree in the terminal, from this process or from the reports of others. |
-| [`tracking-jsonl`](tracking-jsonl) | Writes the tree to a JSON Lines file and reads it back. See [FORMAT.md](FORMAT.md). |
+| [`tracking`](https://docs.rs/tracking) | The API for reporting. Programs and libraries depend on this. |
+| [`tracking-core`](https://docs.rs/tracking-core) | The task handle, the records, attribute values and the `Subscriber` trait. Subscribers depend on this. |
+| [`tracking-macros`](https://docs.rs/tracking-macros) | The `#[instrument]` attribute. `tracking` re-exports it. |
+| [`tracking-term`](https://docs.rs/tracking-term) | Shows the tree in the terminal, from this process or from the reports of others. |
+| [`tracking-jsonl`](https://docs.rs/tracking-jsonl) | Writes the tree to a JSON Lines file and reads it back. See [FORMAT.md](https://github.com/tracel-ai/tracking/blob/main/FORMAT.md). |
 
 `tracking` re-exports `tracking-core`, the same way `tracing` re-exports `tracing-core`. The
 global subscriber and the current task live in `tracking-core`, so two versions of `tracking` in
-one build still report to the same place, as long as they use the same `tracking-core`.
+one build still report to the same place, as long as they use the same minor version of
+`tracking-core`.
 
 ## Functions
 
@@ -110,7 +137,8 @@ an attribute.
 A `Task` is a cheap handle that can be cloned and sent to other threads:
 
 - On another thread, `task.in_scope(|| ...)` or `task.enter()` continues the tree.
-- In async code, `future.in_task(task)` makes the task current while the future runs.
+- In async code, `future.in_task(task)` makes the task current while the future runs. It comes
+  from the `tracking::TrackFuture` trait.
 - For a child process, `task.propagate(&mut command)` sets `TRACKING_PARENT`. In a report
   written by both processes, the child's tasks appear under `task`.
 
@@ -129,11 +157,46 @@ for shard in shards.iter().track("write-shards") {
 ```
 
 Progress is kept in atomics, and subscribers read it when they need it, so calling `inc`
-in a hot loop is cheap. The subscribers here only update memory or send on a channel on
-the caller's thread, and do their I/O on threads of their own. To keep even that out of
-timed code, `JsonlSubscriber::builder().flush_manually()` writes only when told to.
+in a hot loop is cheap. On the caller's thread, `JsonlSubscriber` only sends on a channel, and
+writes the file on a thread of its own. To keep even that out of timed code,
+`JsonlSubscriber::builder().flush_manually()` writes only when told to. `TerminalSubscriber`
+redraws the open tasks on a thread of its own too, but prints the final tree of a top-level task
+on the thread that ends it.
+
+## In the terminal
+
+While tasks run, `TerminalSubscriber` draws them at the bottom of the terminal, and each redraw
+erases what else was written there since the last one. Keep a clone of the subscriber, and print
+through `suspend`:
+
+```rust
+let terminal = TerminalSubscriber::stderr();
+tracking::set_global_subscriber(terminal.clone())?;
+
+terminal.suspend(|| println!("reading users.csv"));
+```
+
+## Reports
+
+A report is a file with one JSON object per line. `Report` reads it back:
+
+```rust
+let report = tracking_jsonl::Report::read("report.jsonl")?;
+for task in report.tasks() {
+    if let Some(latency) = task.metric("latency") {
+        println!("{}: {}", task.name, latency.value);
+    }
+}
+print!("{report}");
+```
+
+Printing it draws the same tree as the terminal, with every event and output. The guard returned
+with the subscriber writes what is left when it is dropped, and `guard.flush()` returns any error
+met while writing.
 
 ## Example
+
+In a clone of the repository:
 
 ```sh
 cargo run -p tracking-term --example import
@@ -215,14 +278,17 @@ for work and its results: progress with totals, measurements with units and a di
 events, outputs and outcomes, stored so a program or a person can read them back.
 `tracking` has no log lines of its own: a task's message is only its latest status.
 
-A `tracking-tracing` crate is planned after 0.1, to connect the two: tagging each `tracing`
-event with the task it came from, turning chosen spans into tasks, and recording chosen
-events, like warnings, as `tracking` events.
+A program can use both. They don't know of each other: a `tracing` span is not a task, and a
+`tracing` event doesn't say which task it came from.
 
-## Status
+## Versions
 
-Before 0.1. The API may still change. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
-repository tasks, CI and releases.
+[CHANGELOG.md](https://github.com/tracel-ai/tracking/blob/main/CHANGELOG.md)
+lists the changes of each release. Until 1.0, a new minor version, like 0.3, may break the API,
+and a patch version doesn't. Version 1 of the report format stays readable by later versions.
+
+[CONTRIBUTING.md](https://github.com/tracel-ai/tracking/blob/main/CONTRIBUTING.md)
+covers the repository tasks, CI and releases.
 
 ## License
 
