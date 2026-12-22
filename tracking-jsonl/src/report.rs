@@ -1,7 +1,7 @@
 use crate::format::{
     EventLine, Line, MetricLine, OutputLine, TaskEndLine, TaskStartLine, TaskUpdateLine,
 };
-use crate::processes::{Processes, Read};
+use crate::processes::{Processes, ReadLine};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::File;
@@ -44,7 +44,10 @@ pub struct Report {
     index: HashMap<String, usize>,
     roots: Vec<usize>,
     loose: Loose,
-    skipped: usize,
+    /// Lines that can't be parsed.
+    invalid: usize,
+    /// Lines of processes writing a newer version of the format.
+    newer: usize,
     processes: Processes,
     /// Maps a parent that hasn't started yet to the indices of the tasks waiting for it, in
     /// start order.
@@ -151,13 +154,15 @@ impl Report {
     /// Reads a report from `reader`.
     ///
     /// Lines that can't be parsed, like a line cut short by a killed process, are skipped
-    /// and counted in [`Report::skipped`].
+    /// and counted in [`Report::skipped`]. An error is one of `reader` itself.
     pub fn from_reader(mut reader: impl BufRead) -> io::Result<Report> {
         let mut report = Report::new();
-        let mut line = String::new();
-        while reader.read_line(&mut line)? > 0 {
-            let trimmed = line.trim_end_matches(['\n', '\r']);
-            report.push(trimmed);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            match std::str::from_utf8(&line) {
+                Ok(text) => report.push(text.trim_end_matches(['\n', '\r'])),
+                Err(_) => report.invalid += 1,
+            }
             line.clear();
         }
         Ok(report)
@@ -170,9 +175,10 @@ impl Report {
     /// Pass only whole lines: the last line of a file being written may not be finished yet.
     pub fn push(&mut self, text: &str) {
         match self.processes.read(text) {
-            Read::Line(line) => self.add(line),
-            Read::Skipped => self.skipped += 1,
-            _ => {}
+            ReadLine::Line(line) => self.add(line),
+            ReadLine::Invalid => self.invalid += 1,
+            ReadLine::Newer => self.newer += 1,
+            ReadLine::Blank => {}
         }
     }
 
@@ -221,9 +227,17 @@ impl Report {
         self.tasks.is_empty()
     }
 
-    /// Returns the number of lines that were skipped.
+    /// Returns the number of lines that were skipped, including those
+    /// [`skipped_newer`](Report::skipped_newer) counts.
     pub fn skipped(&self) -> usize {
-        self.skipped
+        self.invalid + self.newer
+    }
+
+    /// Returns the number of lines that were skipped because the process that wrote them uses
+    /// a newer version of the format. A newer version of this crate can read them. The other
+    /// skipped lines can't be parsed.
+    pub fn skipped_newer(&self) -> usize {
+        self.newer
     }
 }
 

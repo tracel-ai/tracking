@@ -1,4 +1,4 @@
-//! A [tracking](https://github.com/jwric/tracking) subscriber that writes the task tree to a
+//! A [tracking](https://github.com/tracel-ai/tracking) subscriber that writes the task tree to a
 //! [JSON Lines](https://jsonlines.org) file, and a reader for those files.
 //!
 //! By convention, a program writes a report when the [`REPORT_ENV`] environment variable
@@ -55,7 +55,7 @@ mod report;
 mod subscriber;
 mod writer;
 
-pub use processes::{Processes, Read};
+pub use processes::{Processes, ReadLine};
 pub use report::{Report, TaskRecord};
 pub use subscriber::{JsonlBuilder, JsonlSubscriber, WriterGuard};
 

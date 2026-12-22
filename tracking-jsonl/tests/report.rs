@@ -127,6 +127,7 @@ fn newer_version_is_skipped() {
     ];
     let report = report(&lines);
     assert_eq!((roots(&report), report.skipped()), (vec!["a.1"], 1));
+    assert_eq!(report.skipped_newer(), 1);
 }
 
 #[test]
@@ -187,6 +188,7 @@ fn torn_line_is_skipped() {
     let torn = r#"{"type":"task_start","task":"a.2","na"#;
     let report = report(&[start("a.1", None, "whole"), torn.to_owned()]);
     assert_eq!((report.len(), report.skipped()), (1, 1));
+    assert_eq!(report.skipped_newer(), 0);
 }
 
 #[test]
@@ -289,4 +291,16 @@ fn display_folds_many_children() {
     assert!(!text.contains("candidate-4 "), "{text}");
     assert!(text.contains("├─ … 6 more"), "{text}");
     assert!(text.contains("└─ candidate-12 "), "{text}");
+}
+
+#[test]
+fn a_line_cut_inside_a_character_is_skipped() {
+    let cut = "{\"type\":\"task_start\",\"task\":\"a.2\",\"name\":\"é".as_bytes();
+    let mut bytes = cut[..cut.len() - 1].to_vec();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(start("a.1", None, "whole").as_bytes());
+
+    let report = Report::from_reader(bytes.as_slice()).unwrap();
+
+    assert_eq!((roots(&report), report.skipped()), (vec!["a.1"], 1));
 }

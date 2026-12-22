@@ -5,7 +5,7 @@ use crate::task::{Remote, Task};
 use crate::tree::{NodeId, Notice, Tree};
 use std::collections::{HashMap, HashSet};
 use tracking_jsonl::format::{Line, TaskStartLine};
-use tracking_jsonl::{Processes, Read};
+use tracking_jsonl::{Processes, ReadLine};
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +36,7 @@ impl Sources {
     /// Applies a line of `source`. A line that can't be read, or that doesn't fit what the
     /// source wrote before, changes nothing.
     pub fn apply(&mut self, tree: &mut Tree, source: &str, text: &str) -> Option<Notice> {
-        let Read::Line(line) = self.source(source)?.processes.read(text) else {
+        let ReadLine::Line(line) = self.source(source)?.processes.read(text) else {
             return None;
         };
         match line {

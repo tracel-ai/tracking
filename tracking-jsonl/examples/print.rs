@@ -20,8 +20,13 @@ fn main() -> ExitCode {
         }
     };
     print!("{report}");
-    if report.skipped() > 0 {
-        eprintln!("skipped {} invalid lines", report.skipped());
+    let newer = report.skipped_newer();
+    let invalid = report.skipped() - newer;
+    if invalid > 0 {
+        eprintln!("skipped {invalid} invalid lines");
+    }
+    if newer > 0 {
+        eprintln!("skipped {newer} lines of a newer version of the format");
     }
     ExitCode::SUCCESS
 }
