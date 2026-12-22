@@ -1,4 +1,7 @@
-//! Used by the macros of `tracking`. Not part of the API.
+//! Used by `tracking` and its macros. Not part of the API.
+//!
+//! A `tracking` can be built with any later `tracking-core` of the same minor version, so what is
+//! here keeps its signature until the next minor version.
 
 use crate::Attributes;
 
