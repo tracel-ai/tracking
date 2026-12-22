@@ -224,6 +224,12 @@ impl State {
         let _previous = mem::replace(&mut lock(&self.rare).message, message);
     }
 
+    /// Counts one handle less. Returns `true` if it was the last one.
+    #[inline]
+    fn release(&self) -> bool {
+        self.handles.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+
     /// Returns `false` if the last handle was dropped, so the task can't get a new one.
     fn acquire(&self) -> bool {
         let mut handles = self.handles.load(Ordering::Relaxed);
@@ -240,6 +246,19 @@ impl State {
             }
         }
         false
+    }
+
+    fn set_ending(&self, ending: Ending) {
+        let severity = ending.severity();
+        let mut rare = lock(&self.rare);
+        let current = self.ending_kind.load(Ordering::Relaxed);
+        if severity > current {
+            match ending {
+                Ending::Failed(reason) => rare.fail_reason = Some(reason),
+                Ending::Cancelled | Ending::Panicked => rare.fail_reason = None,
+            }
+            self.ending_kind.store(severity, Ordering::Release);
+        }
     }
 
     /// Reports the end of the task, the first time it is called.
@@ -362,6 +381,18 @@ pub fn output_current(name: impl Into<Cow<'static, str>>, value: impl ToValue) -
     OutputBuilder::new_current(name, value)
 }
 
+/// Drops the handle of work that stopped before it finished. If it is the last one, the task
+/// ends as cancelled, unless it failed or panicked. Other handles are left to end the task
+/// their own way.
+pub fn drop_unfinished(mut task: Task) {
+    if let Some(state) = task.state.take() {
+        if state.release() {
+            state.set_ending(Ending::Cancelled);
+            state.finish();
+        }
+    }
+}
+
 /// A handle to a task.
 ///
 /// Tasks are started with a [`TaskBuilder`](crate::TaskBuilder). Cloning a `Task` is cheap,
@@ -393,7 +424,7 @@ impl Drop for Task {
     #[inline]
     fn drop(&mut self) {
         if let Some(state) = &self.state {
-            if state.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if state.release() {
                 state.finish();
             }
         }
@@ -506,7 +537,7 @@ impl Task {
         }
     }
 
-    /// Sets a short line on what the task is doing now, like `"compiling burn-cuda"`.
+    /// Sets a short line on what the task is doing now, like `"compiling 12 of 40 crates"`.
     /// Subscribers read it when they show progress. An empty message clears it.
     ///
     /// It takes a lock and allocates, so call it when the step changes rather than for
@@ -526,7 +557,7 @@ impl Task {
         let Some(state) = &self.state else {
             return;
         };
-        let (name, value) = (name.into(), value.to_value());
+        let (name, value) = (name.into(), value.into_value());
         Arc::make_mut(&mut lock(&state.rare).attributes).set(name.clone(), value.clone());
         let attributes = Attributes::from_one(name, value);
         state.emit(&Record::TaskUpdate(TaskUpdate {
@@ -580,7 +611,7 @@ impl Task {
             if state.ending_kind.load(Ordering::Acquire) >= ENDING_FAILED {
                 return;
             }
-            self.set_ending(Ending::Failed(reason.into()));
+            state.set_ending(Ending::Failed(reason.into()));
         }
     }
 
@@ -593,22 +624,7 @@ impl Task {
             if state.ending_kind.load(Ordering::Acquire) >= ENDING_CANCELLED {
                 return;
             }
-            self.set_ending(Ending::Cancelled);
-        }
-    }
-
-    fn set_ending(&self, ending: Ending) {
-        if let Some(state) = &self.state {
-            let severity = ending.severity();
-            let mut rare = lock(&state.rare);
-            let current = state.ending_kind.load(Ordering::Relaxed);
-            if severity > current {
-                match ending {
-                    Ending::Failed(reason) => rare.fail_reason = Some(reason),
-                    Ending::Cancelled | Ending::Panicked => rare.fail_reason = None,
-                }
-                state.ending_kind.store(severity, Ordering::Release);
-            }
+            state.set_ending(Ending::Cancelled);
         }
     }
 
@@ -694,7 +710,7 @@ fn leave(task: &Task) {
     };
     let id = state.id;
     if thread::panicking() {
-        task.set_ending(Ending::Panicked);
+        state.set_ending(Ending::Panicked);
     }
     let removed = ENTERED.try_with(|entered| {
         let mut entered = entered.borrow_mut();
