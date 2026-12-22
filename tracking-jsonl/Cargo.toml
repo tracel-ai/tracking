@@ -11,7 +11,7 @@ repository.workspace = true
 
 [dependencies]
 tracking-core = { workspace = true, features = ["serde"] }
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
