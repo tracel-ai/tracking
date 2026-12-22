@@ -74,7 +74,7 @@ The crates need Rust 1.85 or later.
 | Task | A unit of work: a build, a download, a migration, a test, a deploy. Tasks nest, within a process and across processes. |
 | Attributes | What a task is: its inputs and settings. Named values that can be numbers, strings, booleans, lists or maps, nested like JSON. |
 | Progress | Steps done out of a total, in a unit like bytes or rows, and a message with the latest status. |
-| Metric | A number measured while a task runs, with a unit, whether higher or lower is better, and attributes. A metric recorded several times is a series. |
+| Metric | A number measured while a task runs, with a unit, whether higher or lower is better, and attributes. A metric recorded several times is a series, and an attribute like `step` places each value in it. |
 | Event | Something that happened along the way, like a retry or a skipped row, with attributes. |
 | Output | Something a task produced: a file, a URL, an id, a version. It has a name, a value of any kind, and attributes. |
 | Outcome | How a task ended: succeeded, failed with a reason, panicked or cancelled, and how long it took by a monotonic clock. |
@@ -228,23 +228,6 @@ release version=1.4.0  ✓ 7.71s
 ```
 
 `upload` runs in a child process.
-
-## Experiment tracking
-
-A training run fits the same model: the run is a task, its hyperparameters are
-attributes, a curve is a metric recorded with a `step` attribute, a checkpoint is an
-event or an output, and the trained model is an output.
-
-```rust
-let _run = tracking::task("train")
-    .attr("optimizer", tracking::attrs! { name: "adamw", lr: 3e-4 })
-    .entered();
-for step in 0..steps {
-    let loss = train_step()?;
-    tracking::metric("loss").attr("step", step).lower_is_better().record(loss);
-}
-tracking::output("model", Path::new("model.safetensors")).record();
-```
 
 ## Writing a subscriber
 
