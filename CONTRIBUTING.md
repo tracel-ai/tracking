@@ -66,8 +66,8 @@ other than the core breaks. Before their versions may differ, the release proces
    git push origin v0.2.0
    ```
 
-The release workflow publishes `tracking-core` and `tracking-macros`, then `tracking`,
-`tracking-term` and `tracking-jsonl`, and creates the GitHub release with generated notes. Each
+The release workflow publishes `tracking-core` and `tracking-macros`, then `tracking`, then
+`tracking-jsonl`, then `tracking-term`, and creates the GitHub release with generated notes. Each
 job checks that the tag matches the crate's version and skips a crate already published at
 it, so a failed run can be rerun from GitHub.
 
