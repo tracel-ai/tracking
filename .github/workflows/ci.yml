@@ -89,3 +89,7 @@ jobs:
       # Packages every crate and builds it against the others as packaged, so a
       # release fails here before a tag is pushed.
       - run: cargo publish --locked --workspace --dry-run
+        env:
+          # Cargo reuses what it built from a crate of the same version, and the version stays
+          # the same between releases, so each run builds in a directory of its own.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/package-${{ github.run_id }}-${{ github.run_attempt }}
