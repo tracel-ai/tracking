@@ -368,3 +368,15 @@ fn display_counts_the_failures_it_folds() {
 
     assert!(text.contains("├─ … 86 more, 39 with failures\n"), "{text}");
 }
+
+#[test]
+fn an_attribute_nested_as_deep_as_the_format_allows_is_read() {
+    let nested = format!("{}1{}", "[".repeat(125), "]".repeat(125));
+    let line = format!(
+        r#"{{"type":"event","origin":"a","name":"deep","attributes":{{"k":{nested}}},"time":0}}"#
+    );
+
+    let report = report(&[line]);
+
+    assert_eq!((report.loose_events().len(), report.skipped()), (1, 0));
+}
