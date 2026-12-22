@@ -76,6 +76,28 @@ jobs:
       # The xtask crate is not published and needs a newer Rust too.
       - run: cargo check --locked --workspace --exclude xtask --all-targets --all-features
 
+  platforms:
+    name: Check ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          - aarch64-apple-darwin
+          - wasm32-unknown-unknown
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # A check links nothing, so Linux can check every target.
+      - run: cargo check --locked --workspace --exclude xtask --all-features --target ${{ matrix.target }}
+
   package:
     name: Package
     runs-on: ubuntu-latest
