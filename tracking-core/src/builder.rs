@@ -1,7 +1,7 @@
 use crate::record::{Better, Event, Metric, Output, Record};
 use crate::subscriber::{self, Dispatch};
 use crate::task::{State, with_current_state};
-use crate::{Attributes, EnteredTask, Task, TaskId, ToValue, Value};
+use crate::{Attributes, EnteredTask, MetricValue, Task, TaskId, ToValue, Value};
 use std::borrow::Cow;
 use std::time::SystemTime;
 
@@ -272,7 +272,7 @@ struct MetricInner {
 /// ```
 /// # let task = tracking_core::Task::none();
 /// task.metric("latency").unit("ms").lower_is_better().record(3.2);
-/// task.metric("rows_per_second").attr("file", "users.csv").record(52_000.0);
+/// task.metric("rows").attr("file", "users.csv").record(52_000);
 /// ```
 #[must_use = "the metric is not reported until `record` is called"]
 #[derive(Debug)]
@@ -338,12 +338,26 @@ impl MetricBuilder {
         self
     }
 
-    /// Reports the metric. The value may be NaN or infinite.
+    /// Reports the metric. The value is a number, which may be NaN or infinite, or a
+    /// [`Duration`](std::time::Duration), which is converted to the metric's unit, or is in
+    /// seconds without one.
+    ///
+    /// ```
+    /// # let task = tracking_core::Task::none();
+    /// use std::time::Duration;
+    ///
+    /// let took = Duration::from_micros(3200);
+    /// task.metric("latency").unit("ms").record(took); // 3.2 ms
+    /// task.metric("latency").record(took); // 0.0032 s
+    /// ```
     #[inline(always)]
-    pub fn record(self, value: f64) {
+    pub fn record(self, value: impl MetricValue) {
         let Some(inner) = self.0 else {
             return;
         };
+        let default_unit = || value.default_unit().map(Cow::Borrowed);
+        let unit = inner.unit.or_else(default_unit);
+        let value = value.to_f64(unit.as_deref());
         let Target {
             subscriber,
             task,
@@ -353,7 +367,7 @@ impl MetricBuilder {
             task,
             name: inner.name,
             value,
-            unit: inner.unit,
+            unit,
             better: inner.better,
             attributes,
             time: SystemTime::now(),
@@ -454,7 +468,7 @@ impl OutputBuilder {
         OutputBuilder(Target::new(task).map(|target| OutputInner {
             target,
             name: name.into(),
-            value: value.to_value(),
+            value: value.into_value(),
         }))
     }
 
@@ -466,7 +480,7 @@ impl OutputBuilder {
         OutputBuilder(Target::new_current().map(|target| OutputInner {
             target,
             name: name.into(),
-            value: value.to_value(),
+            value: value.into_value(),
         }))
     }
 
