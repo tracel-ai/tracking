@@ -1,5 +1,6 @@
 //! `#[instrument]` adds no warning to the functions it is put on.
 
+#![cfg(feature = "macros")]
 #![deny(warnings, clippy::all)]
 
 /// The compiler lints the braces of a body on one line, which rustfmt would split.

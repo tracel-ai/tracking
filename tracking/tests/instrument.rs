@@ -1,5 +1,7 @@
 //! Tests of `#[instrument]` and `TrackIterator`.
 
+#![cfg(feature = "macros")]
+
 mod common;
 
 use common::{attrs, block_on, failed, metrics, named, outcome, progress, started, string};
