@@ -18,9 +18,13 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::iter::FusedIterator;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
+use std::{slice, vec};
 
 /// Maximum UTF-8 byte length stored inline inside [`Str`] without heap allocation.
 const INLINE_CAP: usize = 22;
@@ -258,6 +262,120 @@ pub enum Value {
     Map(Attributes),
 }
 
+impl Value {
+    /// Returns `true` for [`Value::Null`].
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// Returns the boolean, if this is one.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Returns the integer, signed or not, if this is one that fits an `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::I64(value) => Some(*value),
+            Value::U64(value) => i64::try_from(*value).ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns the integer, signed or not, if this is one that fits a `u64`.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::I64(value) => u64::try_from(*value).ok(),
+            Value::U64(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Returns the number, if this is one. An integer above 2^53 is rounded.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::I64(value) => Some(*value as f64),
+            Value::U64(value) => Some(*value as f64),
+            Value::F64(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Returns the string, if this is one.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Returns the values of the list, if this is one.
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    /// Returns the named values of the map, if this is one.
+    pub fn as_map(&self) -> Option<&Attributes> {
+        match self {
+            Value::Map(attributes) => Some(attributes),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! from {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for Value {
+                #[inline]
+                fn from(value: $ty) -> Value {
+                    value.into_value()
+                }
+            }
+        )*
+    };
+}
+
+from!(
+    bool,
+    char,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f32,
+    f64,
+    &str,
+    String,
+    Cow<'_, str>,
+    Str,
+    Attributes,
+);
+
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(values: Vec<T>) -> Value {
+        Value::List(values.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(value: Option<T>) -> Value {
+        value.map_or(Value::Null, Into::into)
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Value) -> bool {
         match (self, other) {
@@ -306,7 +424,8 @@ type Entry = (Cow<'static, str>, Value);
 
 /// Named values, in the order they were added.
 ///
-/// Adding a name that is already there replaces its value in place.
+/// Adding a name that is already there replaces its value in place. Two sets are equal if they
+/// have the same values under the same names in the same order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Attributes {
     entries: Vec<Entry>,
@@ -348,7 +467,7 @@ impl Attributes {
 
     /// Adds an attribute, or replaces the value of the one with the same name.
     pub fn insert(&mut self, name: impl Into<Cow<'static, str>>, value: impl ToValue) {
-        self.set(name.into(), value.to_value());
+        self.set(name.into(), value.into_value());
     }
 
     pub(crate) fn set(&mut self, name: Cow<'static, str>, value: Value) {
@@ -365,8 +484,10 @@ impl Attributes {
     }
 
     /// Returns the attributes in the order they were added.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &Value)> {
-        self.entries.iter().map(|(key, value)| (&**key, value))
+    pub fn iter(&self) -> Iter<'_> {
+        Iter {
+            entries: self.entries.iter(),
+        }
     }
 
     /// Returns the number of attributes.
@@ -379,17 +500,6 @@ impl Attributes {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    /// Adds every attribute of `other`, replacing those with the same names.
-    pub fn extend(&mut self, other: Attributes) {
-        if self.entries.is_empty() {
-            self.entries = other.entries;
-            return;
-        }
-        for (name, value) in other.entries {
-            self.set(name, value);
-        }
     }
 }
 
@@ -410,12 +520,106 @@ impl<K: Into<Cow<'static, str>>, V: ToValue> FromIterator<(K, V)> for Attributes
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Attributes {
         let iter = iter.into_iter();
         let mut attributes = Attributes::with_capacity(iter.size_hint().0);
-        for (name, value) in iter {
-            attributes.insert(name, value);
-        }
+        attributes.extend(iter);
         attributes
     }
 }
+
+/// Adds each attribute, replacing those with the same names.
+impl<K: Into<Cow<'static, str>>, V: ToValue> Extend<(K, V)> for Attributes {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        for (name, value) in iter {
+            self.insert(name, value);
+        }
+    }
+}
+
+impl IntoIterator for Attributes {
+    type Item = (Cow<'static, str>, Value);
+    type IntoIter = IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> IntoIter {
+        IntoIter {
+            entries: self.entries.into_iter(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Attributes {
+    type Item = (&'a str, &'a Value);
+    type IntoIter = Iter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}
+
+/// An iterator over the names and values of [`Attributes`], in the order they were added.
+/// Returned by [`Attributes::iter`].
+#[derive(Clone, Debug)]
+pub struct Iter<'a> {
+    entries: slice::Iter<'a, Entry>,
+}
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = (&'a str, &'a Value);
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a str, &'a Value)> {
+        self.entries.next().map(|(name, value)| (&**name, value))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for Iter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let entry = self.entries.next_back();
+        entry.map(|(name, value)| (&**name, value))
+    }
+}
+
+impl ExactSizeIterator for Iter<'_> {}
+
+impl FusedIterator for Iter<'_> {}
+
+/// An iterator that takes the names and values out of [`Attributes`], in the order they were
+/// added.
+#[derive(Debug)]
+pub struct IntoIter {
+    entries: vec::IntoIter<Entry>,
+}
+
+impl Iterator for IntoIter {
+    type Item = (Cow<'static, str>, Value);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for IntoIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.entries.next_back()
+    }
+}
+
+impl ExactSizeIterator for IntoIter {}
+
+impl FusedIterator for IntoIter {}
 
 /// Converts a value into an attribute [`Value`].
 ///
@@ -428,6 +632,15 @@ impl<K: Into<Cow<'static, str>>, V: ToValue> FromIterator<(K, V)> for Attributes
 pub trait ToValue {
     /// Returns the value.
     fn to_value(&self) -> Value;
+
+    /// Turns `self` into the value. A type that can do it without a copy overrides it.
+    #[inline]
+    fn into_value(self) -> Value
+    where
+        Self: Sized,
+    {
+        self.to_value()
+    }
 }
 
 impl<T: ToValue + ?Sized> ToValue for &T {
@@ -451,10 +664,29 @@ impl<T: ToValue + ?Sized> ToValue for Box<T> {
     }
 }
 
+impl<T: ToValue + ?Sized> ToValue for Rc<T> {
+    #[inline]
+    fn to_value(&self) -> Value {
+        (**self).to_value()
+    }
+}
+
+impl<T: ToValue + ?Sized> ToValue for Arc<T> {
+    #[inline]
+    fn to_value(&self) -> Value {
+        (**self).to_value()
+    }
+}
+
 impl ToValue for Value {
     #[inline]
     fn to_value(&self) -> Value {
         self.clone()
+    }
+
+    #[inline]
+    fn into_value(self) -> Value {
+        self
     }
 }
 
@@ -462,6 +694,11 @@ impl ToValue for Attributes {
     #[inline]
     fn to_value(&self) -> Value {
         Value::Map(self.clone())
+    }
+
+    #[inline]
+    fn into_value(self) -> Value {
+        Value::Map(self)
     }
 }
 
@@ -502,6 +739,22 @@ impl ToValue for Path {
 impl ToValue for PathBuf {
     fn to_value(&self) -> Value {
         self.as_path().to_value()
+    }
+}
+
+/// A string of one character.
+impl ToValue for char {
+    #[inline]
+    fn to_value(&self) -> Value {
+        Value::String(Str::new(self.encode_utf8(&mut [0; 4])))
+    }
+}
+
+/// A float, in seconds.
+impl ToValue for Duration {
+    #[inline]
+    fn to_value(&self) -> Value {
+        Value::F64(self.as_secs_f64())
     }
 }
 
@@ -562,9 +815,12 @@ impl<K: AsRef<str>, V: ToValue> ToValue for BTreeMap<K, V> {
     }
 }
 
+/// The names are sorted, so equal maps give the same value.
 impl<K: AsRef<str>, V: ToValue, S: BuildHasher> ToValue for HashMap<K, V, S> {
     fn to_value(&self) -> Value {
-        map(self.iter())
+        let mut entries: Vec<(&K, &V)> = self.iter().collect();
+        entries.sort_by(|(a, _), (b, _)| a.as_ref().cmp(b.as_ref()));
+        map(entries.into_iter())
     }
 }
 
@@ -582,8 +838,7 @@ where
 /// Struct fields become a map, with their names sorted. An integer that isn't negative
 /// becomes a [`Value::U64`]. Map keys that are numbers or booleans become strings, like
 /// `"1"` or `"true"`. A value that fails to serialize, like a map whose keys are lists or an
-/// integer that doesn't fit 64 bits, becomes [`Value::Null`], and so does a NaN or infinite
-/// float.
+/// integer that doesn't fit 64 bits, becomes [`Value::Null`] as a whole.
 ///
 /// ```
 /// #[derive(serde::Serialize)]
@@ -832,11 +1087,7 @@ mod serde_impls {
         }
 
         fn serialize_f64(self, v: f64) -> Result<Value, SerError> {
-            Ok(if v.is_finite() {
-                Value::F64(v)
-            } else {
-                Value::Null
-            })
+            Ok(Value::F64(v))
         }
 
         fn serialize_char(self, v: char) -> Result<Value, SerError> {
@@ -1270,7 +1521,7 @@ mod serde_impls {
 #[cfg(test)]
 mod tests {
     use super::{Attributes, Str, ToValue, Value};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     #[test]
     fn insert_replaces_in_place() {
@@ -1328,6 +1579,58 @@ mod tests {
         assert_eq!(text, "{hidden: [64, 64], out: [10]} null");
     }
 
+    #[test]
+    fn an_integer_reads_as_any_number_it_fits() {
+        let value = Value::from(-2);
+
+        assert_eq!(
+            (value.as_i64(), value.as_u64(), value.as_f64()),
+            (Some(-2), None, Some(-2.0))
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_reads_as_none() {
+        let value = Value::from("2");
+
+        assert_eq!((value.as_i64(), value.as_f64()), (None, None));
+    }
+
+    #[test]
+    fn a_list_of_options_converts_into_a_value() {
+        let value = Value::from(vec![Some("a"), None]);
+
+        assert_eq!(value.as_list(), Some(&[Value::from("a"), Value::Null][..]));
+    }
+
+    #[test]
+    fn extend_replaces_the_values_of_names_already_there() {
+        let mut attributes = Attributes::from_iter([("a", 1), ("b", 2)]);
+
+        attributes.extend([("a", 3), ("c", 4)]);
+
+        assert_eq!(attributes.to_string(), "{a: 3, b: 2, c: 4}");
+    }
+
+    #[test]
+    fn attributes_give_their_entries_in_order() {
+        let attributes = Attributes::from_iter([("b", 1), ("a", 2)]);
+
+        let names: Vec<_> = attributes.into_iter().map(|(name, _)| name).collect();
+
+        assert_eq!(names, ["b", "a"]);
+    }
+
+    #[test]
+    fn the_names_of_a_hash_map_are_sorted() {
+        let map: HashMap<String, usize> = (0..10).map(|n| (n.to_string(), n)).collect();
+
+        let value = map.to_value();
+
+        let names = value.as_map().unwrap().iter().map(|(name, _)| name);
+        assert!(names.is_sorted());
+    }
+
     #[cfg(feature = "serde")]
     mod serde {
         use super::super::{Value, serde};
@@ -1353,8 +1656,8 @@ mod tests {
         }
 
         #[test]
-        fn a_float_that_is_not_finite_is_null() {
-            assert_eq!(serde(&f64::NAN), Value::Null);
+        fn a_float_that_is_not_finite_is_kept() {
+            assert_eq!(serde(&f64::INFINITY), Value::F64(f64::INFINITY));
         }
 
         #[test]
