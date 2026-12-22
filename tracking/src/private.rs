@@ -6,7 +6,6 @@ use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 use tracking_core::{Task, TaskBuilder};
 
 pub use tracking_core::__private::{attributes_with_capacity, child_task, reserve_attrs};
@@ -24,10 +23,6 @@ pub fn total<T: TryInto<u64>>(builder: TaskBuilder, total: T) -> TaskBuilder {
         Ok(total) => builder.total(total),
         Err(_) => builder,
     }
-}
-
-pub fn metric<T: MetricValue + ?Sized>(value: &T) -> f64 {
-    value.to_f64()
 }
 
 pub fn fail(task: &Task, reason: String) {
@@ -78,14 +73,18 @@ pin_project! {
     pub struct InstrumentFuture<F> {
         #[pin]
         future: F,
-        task: Option<Task>,
+        // After the future, so the tasks the future holds end before this one.
+        task: CancelOnDrop,
     }
+}
 
-    impl<F> PinnedDrop for InstrumentFuture<F> {
-        fn drop(this: Pin<&mut Self>) {
-            if let Some(task) = this.project().task.take() {
-                task.cancel();
-            }
+/// A task that is cancelled if it is still there when this is dropped.
+struct CancelOnDrop(Option<Task>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.cancel();
         }
     }
 }
@@ -95,7 +94,7 @@ pin_project! {
 pub fn instrument_future<F: Future>(future: F, task: Task) -> InstrumentFuture<F> {
     InstrumentFuture {
         future,
-        task: Some(task),
+        task: CancelOnDrop(Some(task)),
     }
 }
 
@@ -105,48 +104,14 @@ impl<F: Future> Future for InstrumentFuture<F> {
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let task = this.task.as_ref().expect("polled after completion");
+        let task = this.task.0.as_ref().expect("polled after completion");
         let _entered = task.enter();
         match this.future.poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(output) => {
                 drop(_entered);
-                Poll::Ready((output, this.task.take().unwrap()))
+                Poll::Ready((output, this.task.0.take().unwrap()))
             }
         }
     }
 }
-
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` can't be recorded as a metric",
-    label = "expected a number or a `Duration`"
-)]
-pub trait MetricValue {
-    fn to_f64(&self) -> f64;
-}
-
-impl<T: MetricValue + ?Sized> MetricValue for &T {
-    fn to_f64(&self) -> f64 {
-        (**self).to_f64()
-    }
-}
-
-impl MetricValue for Duration {
-    fn to_f64(&self) -> f64 {
-        self.as_secs_f64()
-    }
-}
-
-macro_rules! numbers {
-    ($($ty:ty),*) => {
-        $(
-            impl MetricValue for $ty {
-                fn to_f64(&self) -> f64 {
-                    *self as f64
-                }
-            }
-        )*
-    };
-}
-
-numbers!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);

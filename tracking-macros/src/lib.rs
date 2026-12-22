@@ -8,7 +8,10 @@ use quote::{ToTokens, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
-use syn::{Block, Expr, ItemFn, LitBool, ReturnType, Token, Type, parse_macro_input, token};
+use syn::{
+    Block, Expr, GenericArgument, ItemFn, LitBool, PathArguments, ReturnType, Stmt, Token, Type,
+    TypeParamBound, parse_macro_input, token,
+};
 
 /// Runs a function inside a task.
 ///
@@ -42,8 +45,9 @@ use syn::{Block, Expr, ItemFn, LitBool, ReturnType, Token, Type, parse_macro_inp
 /// - `parent = expr` makes the task a child of the task `expr` instead of the current
 ///   task.
 /// - `ret(metric = "...")` records the return value as a metric of the task. It also takes
-///   `unit = "..."` and `higher_is_better` or `lower_is_better`. The value can be a number,
-///   or a `Duration`, which is recorded in seconds.
+///   `unit = "..."` and `higher_is_better` or `lower_is_better`. The value is anything that
+///   implements `tracking::MetricValue`: a number, or a `Duration`, which is converted to
+///   `unit`, or is in seconds without one.
 /// - `ret(output = "...")` records the return value as an output of the task: something it
 ///   produced, like a path, a URL or an id. The value is anything that implements
 ///   `tracking::ToValue`.
@@ -72,7 +76,7 @@ use syn::{Block, Expr, ItemFn, LitBool, ReturnType, Token, Type, parse_macro_inp
 ///     Ok(PathBuf::from(format!("target/{target}/release/app")))
 /// }
 ///
-/// #[tracking::instrument(attrs(url), ret(metric = "latency", unit = "s", lower_is_better))]
+/// #[tracking::instrument(attrs(url), ret(metric = "latency", unit = "ms", lower_is_better))]
 /// fn ping(url: &str) -> Duration {
 ///     let start = Instant::now();
 ///     // ...
@@ -99,6 +103,13 @@ use syn::{Block, Expr, ItemFn, LitBool, ReturnType, Token, Type, parse_macro_inp
 /// # fn spawn<F>(_: F) {}
 /// spawn(download("https://example.com").in_current_task());
 /// ```
+///
+/// A function that ends with `Box::pin(async move { ... })` is handled like an `async fn`, so
+/// the attribute also works on the methods of an `#[async_trait]` impl. The type the future
+/// gives is read from a return type of `Pin<Box<dyn Future<Output = T>>>` or `BoxFuture<T>`.
+/// For an alias with another name, `result` says that it gives a `Result`. A function that
+/// returns a future in any other way has a task that ends when the function returns, before
+/// the future runs.
 #[proc_macro_attribute]
 pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
     let mut options = Options::default();
@@ -224,87 +235,196 @@ fn set<T>(meta: &ParseNestedMeta, slot: &mut Option<T>, value: T) -> syn::Result
 }
 
 fn expand(options: Options, mut function: ItemFn) -> syn::Result<TokenStream2> {
-    let sig = &function.sig;
+    let ItemFn { sig, block, .. } = &mut function;
     if let Some(constness) = sig.constness {
         return Err(syn::Error::new(
             constness.span,
             "`#[instrument]` can't be used on a `const fn`",
         ));
     }
-    let is_async = sig.asyncness.is_some();
-    let output = match &sig.output {
+    let returned = match &sig.output {
         ReturnType::Type(_, ty) => Some(&**ty),
         ReturnType::Default => None,
     };
-    let named_result = output.is_some_and(is_result);
-    // Whether `Err` fails the task.
-    let result = options.result.unwrap_or(named_result);
-    // Whether only the `Ok` value is recorded. `result = false` keeps this.
-    let unwrap_ok = result || named_result;
-    if result && output.is_none() {
-        return Err(syn::Error::new(
-            sig.ident.span(),
-            "`result` needs a function that returns a `Result`",
-        ));
-    }
-
     let name = match &options.name {
         Some(name) => name.to_token_stream(),
         None => sig.ident.unraw().to_string().to_token_stream(),
     };
     let builder = builder(&options, name);
-    let task = Ident::new("__tracking_task", Span::mixed_site());
-    let ret = Ident::new("__tracking_ret", Span::mixed_site());
-    let block = &function.block;
-
-    let body = if !result && options.ret.is_none() {
-        if is_async {
-            quote! {
-                let #task = #builder.start();
-                let (#ret, #task) = ::tracking::__private::instrument_future(
-                    async move #block,
-                    #task,
-                )
-                .await;
-                ::core::mem::drop(#task);
-                #ret
-            }
-        } else {
-            quote! {
-                let #task = #builder.entered();
-                #block
-            }
-        }
+    if sig.asyncness.is_some() {
+        let ending = Ending::new(&options, returned);
+        check_result(&options, returned, sig.ident.span())?;
+        **block = async_body(&options, &builder, ending, returned, block)?;
+    } else if let Some(future) = boxed_future(block) {
+        let output = returned.and_then(future_output);
+        let ending = Ending::new(&options, output);
+        *future = async_body(&options, &builder, ending, output, future)?;
     } else {
-        // `impl Trait` can't be written as the type of a variable.
-        let annotation = output.filter(|ty| !mentions_impl(ty.to_token_stream()));
-        let finish = finish(&options, (result, unwrap_ok), &task, &ret, output);
-        if is_async {
-            let annotation = annotation.map(|ty| quote!(: (#ty, ::tracking::Task)));
-            quote! {
-                let #task = #builder.start();
-                let (#ret, #task) #annotation = ::tracking::__private::instrument_future(
-                    async move #block,
-                    #task,
-                )
-                .await;
-                #finish
-                ::core::mem::drop(#task);
-                #ret
-            }
-        } else {
-            let annotation = annotation.map(|ty| quote!(-> #ty));
-            quote! {
-                let #task = #builder.entered();
-                // The closure catches `return` and `?`, so the value can be checked.
-                let #ret = ::tracking::__private::call_once(move || #annotation #block);
-                #finish
-                #ret
+        let ending = Ending::new(&options, returned);
+        check_result(&options, returned, sig.ident.span())?;
+        **block = sync_body(&options, &builder, ending, returned, block)?;
+    }
+    Ok(function.into_token_stream())
+}
+
+/// How the return value ends the task.
+#[derive(Clone, Copy)]
+struct Ending {
+    /// `Err` fails the task.
+    fails: bool,
+    /// Only the `Ok` value is recorded. `result = false` keeps this.
+    unwraps: bool,
+}
+
+impl Ending {
+    fn new(options: &Options, output: Option<&Type>) -> Ending {
+        let named_result = output.is_some_and(is_result);
+        let fails = options.result.unwrap_or(named_result);
+        Ending {
+            fails,
+            unwraps: fails || named_result,
+        }
+    }
+}
+
+fn check_result(options: &Options, output: Option<&Type>, span: Span) -> syn::Result<()> {
+    match (options.result, output) {
+        (Some(true), None) => Err(syn::Error::new(
+            span,
+            "`result` needs a function that returns a `Result`",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn sync_body(
+    options: &Options,
+    builder: &TokenStream2,
+    ending: Ending,
+    output: Option<&Type>,
+    block: &Block,
+) -> syn::Result<Block> {
+    let task = task_ident();
+    if !ending.fails && options.ret.is_none() {
+        // The statements alone: a block of one expression would be linted as unused braces.
+        let statements = &block.stmts;
+        return syn::parse2(quote!({
+            let #task = #builder.entered();
+            #(#statements)*
+        }));
+    }
+    let ret = ret_ident();
+    let annotation = annotation(output).map(|ty| quote!(-> #ty));
+    let finish = finish(options, ending, &task, &ret, output);
+    syn::parse2(quote!({
+        let #task = #builder.entered();
+        // The closure catches `return` and `?`, so the value can be checked.
+        let #ret = ::tracking::__private::call_once(move || #annotation #block);
+        #finish
+        #ret
+    }))
+}
+
+/// The body of an async function or block, whose task starts when it is first polled.
+fn async_body(
+    options: &Options,
+    builder: &TokenStream2,
+    ending: Ending,
+    output: Option<&Type>,
+    block: &Block,
+) -> syn::Result<Block> {
+    let (task, ret) = (task_ident(), ret_ident());
+    let annotation = annotation(output)
+        .filter(|_| ending.fails || options.ret.is_some())
+        .map(|ty| quote!(: (#ty, ::tracking::Task)));
+    let finish = finish(options, ending, &task, &ret, output);
+    syn::parse2(quote!({
+        let #task = #builder.start();
+        let (#ret, #task) #annotation = ::tracking::__private::instrument_future(
+            async move #block,
+            #task,
+        )
+        .await;
+        #finish
+        ::core::mem::drop(#task);
+        #ret
+    }))
+}
+
+fn task_ident() -> Ident {
+    Ident::new("__tracking_task", Span::mixed_site())
+}
+
+fn ret_ident() -> Ident {
+    Ident::new("__tracking_ret", Span::mixed_site())
+}
+
+/// The return type, unless it has an `impl Trait`, which can't be the type of a variable.
+fn annotation(output: Option<&Type>) -> Option<&Type> {
+    output.filter(|ty| !mentions_impl(ty.to_token_stream()))
+}
+
+/// Returns the async block of a function that ends with `Box::pin(async move { ... })`, as
+/// `#[async_trait]` writes an `async fn`.
+fn boxed_future(block: &mut Block) -> Option<&mut Block> {
+    let Stmt::Expr(Expr::Call(call), None) = block.stmts.last_mut()? else {
+        return None;
+    };
+    if !is_box_pin(&call.func) || call.args.len() != 1 {
+        return None;
+    }
+    match call.args.first_mut()? {
+        Expr::Async(future) if future.capture.is_some() => Some(&mut future.block),
+        _ => None,
+    }
+}
+
+fn is_box_pin(function: &Expr) -> bool {
+    let Expr::Path(function) = function else {
+        return false;
+    };
+    let mut segments = function.path.segments.iter().rev();
+    segments.next().is_some_and(|last| last.ident == "pin")
+        && segments.next().is_some_and(|parent| parent.ident == "Box")
+}
+
+/// Returns `T` in `Pin<Box<dyn Future<Output = T>>>` or `BoxFuture<'_, T>`.
+fn future_output(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Path(path) => {
+            let last = path.path.segments.last()?;
+            let PathArguments::AngleBracketed(arguments) = &last.arguments else {
+                return None;
+            };
+            let argument = arguments
+                .args
+                .iter()
+                .rev()
+                .find_map(|argument| match argument {
+                    GenericArgument::Type(ty) => Some(ty),
+                    _ => None,
+                })?;
+            match last.ident.to_string().as_str() {
+                "Pin" | "Box" => future_output(argument),
+                "BoxFuture" | "LocalBoxFuture" => Some(argument),
+                _ => None,
             }
         }
-    };
-    *function.block = syn::parse2::<Block>(quote!({ #body }))?;
-    Ok(function.into_token_stream())
+        Type::TraitObject(object) => object.bounds.iter().find_map(|bound| {
+            let TypeParamBound::Trait(bound) = bound else {
+                return None;
+            };
+            let last = bound.path.segments.last()?;
+            let PathArguments::AngleBracketed(arguments) = &last.arguments else {
+                return None;
+            };
+            arguments.args.iter().find_map(|argument| match argument {
+                GenericArgument::AssocType(output) if output.ident == "Output" => Some(&output.ty),
+                _ => None,
+            })
+        }),
+        _ => None,
+    }
 }
 
 fn builder(options: &Options, name: TokenStream2) -> TokenStream2 {
@@ -351,7 +471,7 @@ fn builder(options: &Options, name: TokenStream2) -> TokenStream2 {
 /// Returns the code that fails the task or records the return value.
 fn finish(
     options: &Options,
-    (result, unwrap_ok): (bool, bool),
+    Ending { fails, unwraps }: Ending,
     task: &Ident,
     ret: &Ident,
     output: Option<&Type>,
@@ -369,7 +489,7 @@ fn finish(
             let direction = direction.as_ref().map(|direction| quote!(.#direction()));
             quote_spanned! {span=>
                 #task.metric(#name) #unit #direction
-                    .record(::tracking::__private::metric(#value));
+                    .record(#value);
             }
         }
         Ret::Output { name } => quote_spanned! {span=>
@@ -381,8 +501,8 @@ fn finish(
         use ::tracking::__private::{ByDebug as _, ByDisplay as _, ByType as _};
         ::tracking::__private::fail(&#task, (&&&::tracking::__private::Reason(#error)).reason());
     };
-    let body = match (result, record) {
-        (false, Some(record)) if unwrap_ok => quote! {
+    let body = match (fails, record) {
+        (false, Some(record)) if unwraps => quote! {
             if let ::core::result::Result::Ok(#value) = &#ret {
                 #record
             }

@@ -201,6 +201,20 @@ fn ret_records_metric() {
     assert_eq!(outcome(&records, views[3].id()), failed("empty"));
 }
 
+#[tracking::instrument(ret(metric = "time", unit = "ms"))]
+fn bench_in_milliseconds() -> Duration {
+    Duration::from_millis(1500)
+}
+
+#[test]
+fn ret_converts_a_duration_to_its_unit() {
+    let capture = Capture::new();
+
+    with_subscriber(capture.clone(), bench_in_milliseconds);
+
+    assert_eq!(metrics(&capture.records())[0].value(), 1500.0);
+}
+
 #[tracking::instrument(ret(output = "archive"))]
 fn package(name: &str) -> Result<String, String> {
     match name {
@@ -355,6 +369,86 @@ fn async_fn() {
     assert_eq!(outcome(&records, fetches[2].id()), failed(reason));
     let url = named(&views, "download").attributes();
     assert_eq!(url.get("url"), Some(&string("data")));
+}
+
+#[async_trait::async_trait]
+trait Store {
+    async fn save(&self, key: &str) -> Result<usize, String>;
+}
+
+struct Disk {
+    id: u32,
+}
+
+#[async_trait::async_trait]
+impl Store for Disk {
+    #[tracking::instrument(attrs(id = self.id, key), ret(metric = "written"))]
+    async fn save(&self, key: &str) -> Result<usize, String> {
+        YieldOnce(false).await;
+        let _inner = tracking::task("inner").entered();
+        match key {
+            "" => Err("no key".to_owned()),
+            key => Ok(key.len()),
+        }
+    }
+}
+
+#[test]
+fn a_method_of_an_async_trait_runs_inside_its_task() {
+    let capture = Capture::new();
+
+    let _ = with_subscriber(capture.clone(), || block_on(Disk { id: 7 }.save("a")));
+
+    let views = started(&capture.records());
+    assert_eq!(views[1].parent(), Some(views[0].id()));
+}
+
+#[test]
+fn a_method_of_an_async_trait_records_its_attributes() {
+    let capture = Capture::new();
+
+    let _ = with_subscriber(capture.clone(), || block_on(Disk { id: 7 }.save("a")));
+
+    let save = &started(&capture.records())[0];
+    assert_eq!(save.attributes().to_string(), "{id: 7, key: a}");
+}
+
+#[test]
+fn a_method_of_an_async_trait_records_its_return_value() {
+    let capture = Capture::new();
+
+    let _ = with_subscriber(capture.clone(), || block_on(Disk { id: 7 }.save("abc")));
+
+    assert_eq!(metrics(&capture.records())[0].value(), 3.0);
+}
+
+#[test]
+fn a_method_of_an_async_trait_that_returns_err_fails_its_task() {
+    let capture = Capture::new();
+
+    let _ = with_subscriber(capture.clone(), || block_on(Disk { id: 7 }.save("")));
+
+    let records = capture.records();
+    let save = started(&records)[0].id();
+    assert_eq!(outcome(&records, save), failed("no key"));
+}
+
+type Boxed<T> = Pin<Box<dyn Future<Output = T>>>;
+
+#[tracking::instrument(result)]
+fn boxed_alias() -> Boxed<Result<(), String>> {
+    Box::pin(async move { Err("refused".to_owned()) })
+}
+
+#[test]
+fn a_boxed_future_of_an_alias_fails_its_task_with_the_result_option() {
+    let capture = Capture::new();
+
+    let _ = with_subscriber(capture.clone(), || block_on(boxed_alias()));
+
+    let records = capture.records();
+    let boxed = started(&records)[0].id();
+    assert_eq!(outcome(&records, boxed), failed("refused"));
 }
 
 /// Waits once, then finishes.
