@@ -1,6 +1,6 @@
 //! Builders and doubles for the tests of this crate.
 
-use crate::end::End;
+use crate::end::{End, Ended};
 use crate::render::{self, Mode};
 use crate::task::{Remote, Task};
 use crate::tree::{NodeId, Tree};
@@ -97,6 +97,14 @@ pub fn finished() -> End {
         unreachable!()
     };
     End::from_line(end, UNIX_EPOCH)
+}
+
+/// An end that failed after a second and a half.
+pub fn failed() -> End {
+    End {
+        outcome: Ended::Failed("no disk".to_owned()),
+        ..finished()
+    }
 }
 
 /// The lines of the tree under `root`, with durations replaced as [`untimed`] does.

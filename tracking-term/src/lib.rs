@@ -26,11 +26,12 @@
 //! ```
 //!
 //! Only the last two finished children of a task are shown. When a top-level task ends, its
-//! full tree is printed once, with long lists of children shortened. When stderr is not a
-//! terminal, only these final trees are printed.
+//! full tree is printed once, with long lists of children shortened. The first few children
+//! that failed, or have a failed task under them, are always shown, and the others are counted.
+//! When stderr is not a terminal, only these final trees are printed.
 //!
-//! The subscriber keeps the first and last few finished children of each task, and counts
-//! the others, so a long run with many small tasks uses little memory. On the caller's
+//! The subscriber keeps the first and last few finished children of each task and the first
+//! few with failures, and counts the others, so a long run with many small tasks uses little memory. On the caller's
 //! thread it only updates that tree; the redraws happen on a thread of its own. A final tree
 //! is written on the thread that ends the top-level task.
 //!

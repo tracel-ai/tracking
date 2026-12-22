@@ -304,3 +304,67 @@ fn a_line_cut_inside_a_character_is_skipped() {
 
     assert_eq!((roots(&report), report.skipped()), (vec!["a.1"], 1));
 }
+
+/// The lines of a task whose children `a.1` to `a.<count>` ended, those in `failing` with a
+/// failure.
+fn with_children(count: u64, failing: impl Fn(u64) -> bool) -> Vec<String> {
+    let mut lines = vec![start("a.0", None, "job")];
+    for index in 1..=count {
+        let id = format!("a.{index}");
+        lines.push(start(&id, Some("a.0"), &format!("shard-{index}")));
+        lines.push(match failing(index) {
+            true => failure(&id),
+            false => end(&id, 1.0),
+        });
+    }
+    lines
+}
+
+fn failure(id: &str) -> String {
+    format!(
+        r#"{{"type":"task_end","task":"{id}","outcome":"failed","reason":"disk full","time":1}}"#
+    )
+}
+
+#[test]
+fn display_shows_the_child_that_failed_among_those_it_folds() {
+    let lines = with_children(20, |index| index == 10);
+
+    let text = report(&lines).to_string();
+
+    let expected = "\
+job  running
+├─ shard-1  ✓ 1.00s
+├─ shard-2  ✓ 1.00s
+├─ shard-3  ✓ 1.00s
+├─ … 13 more
+├─ shard-10  ✗ 1.00s (disk full)
+├─ shard-18  ✓ 1.00s
+├─ shard-19  ✓ 1.00s
+└─ shard-20  ✓ 1.00s
+";
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn display_shows_a_folded_child_with_a_failure_under_it() {
+    let mut lines = with_children(20, |_| false);
+    lines.push(start("b.1", Some("a.10"), "write"));
+    lines.push(failure("b.1"));
+
+    let text = report(&lines).to_string();
+
+    assert!(
+        text.contains("├─ shard-10  ✓ 1.00s\n│  └─ write  ✗"),
+        "{text}"
+    );
+}
+
+#[test]
+fn display_counts_the_failures_it_folds() {
+    let lines = with_children(100, |index| index % 2 == 0);
+
+    let text = report(&lines).to_string();
+
+    assert!(text.contains("├─ … 86 more, 39 with failures\n"), "{text}");
+}

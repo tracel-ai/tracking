@@ -1,11 +1,14 @@
 use crate::format::{Better, EventLine, MetricLine, Outcome, OutputLine};
 use crate::report::{Report, TaskRecord};
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use tracking_core::{Attributes, Value};
 
-/// Tasks with more children than this show only the first and last few.
+/// Tasks with more children than this show only the first and last few, and those with
+/// failures.
 const FOLD_ABOVE: usize = 8;
 const FOLD_KEPT_EACH_END: usize = 3;
+const FOLD_KEPT_WITH_FAILURES: usize = 8;
 
 /// Prints the tree, one task per line, with its metrics, events and outputs below it:
 ///
@@ -27,8 +30,9 @@ impl fmt::Display for Report {
             self.loose_outputs(),
         );
         write_records(f, &mut scratch, metrics, events, outputs, "")?;
+        let failures = with_failures(self);
         for root in self.roots() {
-            write_task(f, &mut scratch, &mut prefix, self, root, "")?;
+            write_task(f, &mut scratch, &mut prefix, self, &failures, root, "")?;
         }
         Ok(())
     }
@@ -39,6 +43,7 @@ fn write_task(
     scratch: &mut String,
     indent: &mut String,
     report: &Report,
+    failures: &HashSet<&str>,
     task_record: &TaskRecord,
     branch: &str,
 ) -> fmt::Result {
@@ -64,7 +69,7 @@ fn write_task(
     indent.truncate(saved_indent_len);
 
     let children: Vec<&TaskRecord> = report.children(task_record).collect();
-    let entries = folded(&children);
+    let entries = folded(&children, failures);
     let count = entries.len();
     for (index, entry) in entries.into_iter().enumerate() {
         let (child_branch, next_indent) = if index + 1 == count {
@@ -78,11 +83,17 @@ fn write_task(
                 full_branch.push_str(indent);
                 full_branch.push_str(child_branch);
                 indent.push_str(next_indent);
-                write_task(f, scratch, indent, report, child, &full_branch)?;
+                write_task(f, scratch, indent, report, failures, child, &full_branch)?;
                 indent.truncate(saved_indent_len);
             }
-            Entry::LeftOut(left_out) => {
-                writeln!(f, "{indent}{child_branch}… {left_out} more")?;
+            Entry::LeftOut { count, failures: 0 } => {
+                writeln!(f, "{indent}{child_branch}… {count} more")?;
+            }
+            Entry::LeftOut { count, failures } => {
+                writeln!(
+                    f,
+                    "{indent}{child_branch}… {count} more, {failures} with failures"
+                )?;
             }
         }
     }
@@ -91,18 +102,52 @@ fn write_task(
 
 enum Entry<'a> {
     Task(&'a TaskRecord),
-    LeftOut(usize),
+    LeftOut {
+        count: usize,
+        /// How many of them have failures.
+        failures: usize,
+    },
 }
 
-fn folded<'a>(children: &[&'a TaskRecord]) -> Vec<Entry<'a>> {
+/// The ids of the tasks that failed or panicked, and of every task above one.
+fn with_failures(report: &Report) -> HashSet<&str> {
+    let mut ids = HashSet::new();
+    for task in report.tasks() {
+        let outcome = task.end.as_ref().map(|end| end.outcome);
+        if !matches!(outcome, Some(Outcome::Failed | Outcome::Panicked)) {
+            continue;
+        }
+        let mut above = Some(task);
+        while let Some(task) = above.filter(|task| ids.insert(task.id.as_str())) {
+            above = task.parent.as_deref().and_then(|parent| report.get(parent));
+        }
+    }
+    ids
+}
+
+/// Every child, or the first and last few with a count of the rest between them. The first
+/// few children with failures are shown after the count.
+fn folded<'a>(children: &[&'a TaskRecord], failures: &HashSet<&str>) -> Vec<Entry<'a>> {
     if children.len() <= FOLD_ABOVE {
         return children.iter().map(|&child| Entry::Task(child)).collect();
     }
+    let has_failures = |child: &&&TaskRecord| failures.contains(child.id.as_str());
     let head = &children[..FOLD_KEPT_EACH_END];
+    let middle = &children[FOLD_KEPT_EACH_END..children.len() - FOLD_KEPT_EACH_END];
     let tail = &children[children.len() - FOLD_KEPT_EACH_END..];
-    let mut entries = Vec::with_capacity(2 * FOLD_KEPT_EACH_END + 1);
+    let failed = middle.iter().filter(has_failures).count();
+    let failed_shown = failed.min(FOLD_KEPT_WITH_FAILURES);
+
+    let mut entries = Vec::with_capacity(head.len() + 1 + failed_shown + tail.len());
     entries.extend(head.iter().map(|&child| Entry::Task(child)));
-    entries.push(Entry::LeftOut(children.len() - 2 * FOLD_KEPT_EACH_END));
+    if middle.len() > failed_shown {
+        entries.push(Entry::LeftOut {
+            count: middle.len() - failed_shown,
+            failures: failed - failed_shown,
+        });
+    }
+    let shown = middle.iter().filter(has_failures).take(failed_shown);
+    entries.extend(shown.map(|&child| Entry::Task(child)));
     entries.extend(tail.iter().map(|&child| Entry::Task(child)));
     entries
 }

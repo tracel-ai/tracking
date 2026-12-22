@@ -8,6 +8,9 @@ use tracking_core::{TaskId, Value};
 /// Finished children kept at each end of a task's list. The others are only counted.
 pub const KEPT_EACH_END: usize = 3;
 
+/// Finished children with failures kept between the two ends of a task's list.
+pub const KEPT_WITH_FAILURES: usize = 8;
+
 /// Identifies a task in a [`Tree`]. Ids of tasks from this process are the tasks' own ids,
 /// and ids of tasks read from reports are numbered by the reader, so one tree never mixes
 /// the two.
@@ -53,6 +56,8 @@ pub struct Node {
     open_children: usize,
     /// Finished children removed to save memory.
     pub dropped: usize,
+    /// Children that have failures, the removed ones included.
+    pub failed_children: usize,
     pub end: Option<End>,
     /// The last value of each metric, in order of first appearance.
     pub metrics: Vec<Reading>,
@@ -100,6 +105,7 @@ impl Tree {
             children: Vec::new(),
             open_children: 0,
             dropped: 0,
+            failed_children: 0,
             end: None,
             metrics: Vec::new(),
             events: 0,
@@ -122,6 +128,9 @@ impl Tree {
         if let Some(child_node) = self.nodes.get_mut(&child) {
             child_node.parent = Some(parent);
         }
+        if self.has_failures(child) {
+            self.failed(Some(parent));
+        }
         match self.is_done(child) {
             true => self.compact(parent),
             false => self.opened(Some(parent)),
@@ -136,6 +145,9 @@ impl Tree {
         match node.parent.and_then(|parent| self.nodes.get_mut(&parent)) {
             Some(parent) => parent.children.retain(|&child| child != task),
             None => self.roots.retain(|&root| root != task),
+        }
+        if node.has_failures() {
+            self.unfailed(node.parent);
         }
         if !node.is_done() {
             self.closed(node.parent);
@@ -180,8 +192,13 @@ impl Tree {
         if node.end.is_some() {
             return None;
         }
+        let first_failure = end.outcome.is_failure() && !node.has_failures();
         node.end = Some(end);
-        if let Some(parent) = node.is_done().then_some(node.parent) {
+        let (parent, done) = (node.parent, node.is_done());
+        if first_failure {
+            self.failed(parent);
+        }
+        if done {
             self.closed(parent);
         }
         let root = self.root_of(task);
@@ -242,7 +259,7 @@ impl Tree {
     }
 
     /// Removes the finished children of `parent` that are not among the first or last few,
-    /// once nothing under them is still running.
+    /// once nothing under them is still running. The first few with failures are kept too.
     fn compact(&mut self, parent: NodeId) {
         let Some(node) = self.nodes.get(&parent) else {
             return;
@@ -256,10 +273,15 @@ impl Tree {
                 .filter(|&child| self.is_done(child)),
         );
         if finished.len() > 2 * KEPT_EACH_END {
-            self.drop_children(
-                parent,
-                &finished[KEPT_EACH_END..finished.len() - KEPT_EACH_END],
-            );
+            finished.truncate(finished.len() - KEPT_EACH_END);
+            finished.drain(..KEPT_EACH_END);
+            let mut kept = 0;
+            finished.retain(|&child| {
+                let keep = kept < KEPT_WITH_FAILURES && self.has_failures(child);
+                kept += usize::from(keep);
+                !keep
+            });
+            self.drop_children(parent, &finished);
         }
         self.finished = finished;
     }
@@ -278,6 +300,36 @@ impl Tree {
     /// Returns `true` if the task and every task under it have ended.
     pub fn is_done(&self, task: NodeId) -> bool {
         self.nodes.get(&task).is_some_and(Node::is_done)
+    }
+
+    /// Returns `true` if the task or a task under it failed or panicked.
+    pub fn has_failures(&self, task: NodeId) -> bool {
+        self.nodes.get(&task).is_some_and(Node::has_failures)
+    }
+
+    /// Counts a child of `parent` that now has failures. A parent that had none has some now,
+    /// so its own parent counts it too.
+    fn failed(&mut self, mut parent: Option<NodeId>) {
+        while let Some(node) = parent.and_then(|parent| self.nodes.get_mut(&parent)) {
+            let had_failures = node.has_failures();
+            node.failed_children += 1;
+            if had_failures {
+                return;
+            }
+            parent = node.parent;
+        }
+    }
+
+    /// Uncounts a child of `parent` that had failures and is gone. A parent that now has none
+    /// is uncounted by its own parent in turn.
+    fn unfailed(&mut self, mut parent: Option<NodeId>) {
+        while let Some(node) = parent.and_then(|parent| self.nodes.get_mut(&parent)) {
+            node.failed_children = node.failed_children.saturating_sub(1);
+            if node.has_failures() {
+                return;
+            }
+            parent = node.parent;
+        }
     }
 
     /// Counts a child of `parent` that is not done. A parent that was done is not any more,
@@ -345,14 +397,20 @@ impl Node {
     fn is_done(&self) -> bool {
         self.end.is_some() && self.open_children == 0
     }
+
+    /// Returns `true` if the task or a task under it failed or panicked.
+    fn has_failures(&self) -> bool {
+        let ended = self.end.as_ref();
+        self.failed_children > 0 || ended.is_some_and(|end| end.outcome.is_failure())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeId, Tree};
+    use super::{KEPT_WITH_FAILURES, NodeId, Tree};
     use crate::end::{End, Ended};
     use crate::reading::Reading;
-    use crate::testing::{finished, node, remote};
+    use crate::testing::{failed, finished, node, remote};
     use std::time::Duration;
     use tracking_core::Value;
 
@@ -601,6 +659,74 @@ mod tests {
         let root = tree.get(node(1)).unwrap();
 
         assert_eq!((root.children.len(), root.dropped), (6, 4));
+    }
+
+    #[test]
+    fn a_finished_child_that_failed_is_kept() {
+        let mut tree = tree_of(&[(1, None)]);
+        for child in 2..22 {
+            let end = if child == 11 { failed() } else { finished() };
+            tree.start(node(child), Some(node(1)), remote("child"));
+            tree.end(node(child), end);
+        }
+
+        assert!(tree.contains(node(11)));
+    }
+
+    #[test]
+    fn finished_children_that_failed_beyond_the_first_few_are_only_counted() {
+        let mut tree = tree_of(&[(1, None)]);
+        for child in 2..102 {
+            tree.start(node(child), Some(node(1)), remote("child"));
+            tree.end(node(child), failed());
+        }
+
+        let root = tree.get(node(1)).unwrap();
+
+        assert_eq!(
+            (root.children.len(), root.failed_children),
+            (6 + KEPT_WITH_FAILURES, 100)
+        );
+    }
+
+    #[test]
+    fn a_task_has_the_failures_of_the_tasks_under_it() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+
+        tree.end(node(3), failed());
+
+        assert!(tree.has_failures(node(1)));
+    }
+
+    #[test]
+    fn a_task_is_counted_once_however_many_failures_it_has() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2)), (4, Some(2))]);
+        tree.end(node(3), failed());
+        tree.end(node(4), failed());
+
+        tree.end(node(2), failed());
+
+        assert_eq!(tree.get(node(1)).unwrap().failed_children, 1);
+    }
+
+    #[test]
+    fn a_task_has_the_failures_of_a_root_it_adopts() {
+        let mut tree = tree_of(&[(1, None), (2, None)]);
+        tree.end(node(2), failed());
+
+        tree.adopt(node(2), node(1));
+
+        assert!(tree.has_failures(node(1)));
+    }
+
+    #[test]
+    fn detaching_the_only_child_that_failed_leaves_no_failures() {
+        let mut tree = tree_of(&[(1, None), (2, Some(1)), (3, Some(2))]);
+        tree.end(node(3), failed());
+
+        tree.detach(node(3));
+
+        assert!(!tree.has_failures(node(1)));
     }
 
     #[test]

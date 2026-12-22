@@ -21,6 +21,12 @@ pub enum Ended {
     Unknown,
 }
 
+impl Ended {
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Ended::Failed(_) | Ended::Panicked)
+    }
+}
+
 impl From<&TaskEnd> for End {
     fn from(end: &TaskEnd) -> End {
         let outcome = match end.outcome() {
