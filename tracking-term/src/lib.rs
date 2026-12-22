@@ -52,7 +52,8 @@
 //! The subscriber keeps the first and last few finished children of each task and the first
 //! few with failures, and counts the others, so a long run with many small tasks uses little memory. On the caller's
 //! thread it only updates that tree; the redraws happen on a thread of its own. A final tree
-//! is written on the thread that ends the top-level task.
+//! is written on the thread that ends the top-level task, and a metric or output outside every
+//! task on the thread that records it.
 //!
 //! # Tasks of other processes
 //!
