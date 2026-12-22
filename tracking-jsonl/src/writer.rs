@@ -324,7 +324,7 @@ impl Writer {
         }
         let (outcome, reason) = match end.outcome() {
             record::Outcome::Succeeded => (Outcome::Succeeded, None),
-            record::Outcome::Failed { reason } => (Outcome::Failed, Some(reason.as_str())),
+            record::Outcome::Failed { reason, .. } => (Outcome::Failed, Some(reason.as_str())),
             record::Outcome::Panicked => (Outcome::Panicked, None),
             record::Outcome::Cancelled => (Outcome::Cancelled, None),
             _ => (Outcome::Unknown, None),
@@ -384,10 +384,11 @@ impl Writer {
     }
 
     fn write_metric(&mut self, metric: &record::Metric) {
-        let better = metric.better().map(|better| match better {
-            record::Better::Higher => Better::Higher,
-            record::Better::Lower => Better::Lower,
-        });
+        let better = match metric.better() {
+            Some(record::Better::Higher) => Some(Better::Higher),
+            Some(record::Better::Lower) => Some(Better::Lower),
+            _ => None,
+        };
         let line = BorrowedMetric {
             r#type: "metric",
             task: metric.task().map(|task| self.global_id(task)),

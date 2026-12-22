@@ -25,7 +25,7 @@ impl From<&TaskEnd> for End {
     fn from(end: &TaskEnd) -> End {
         let outcome = match end.outcome() {
             Outcome::Succeeded => Ended::Succeeded,
-            Outcome::Failed { reason } => Ended::Failed(reason.clone()),
+            Outcome::Failed { reason, .. } => Ended::Failed(reason.clone()),
             Outcome::Panicked => Ended::Panicked,
             Outcome::Cancelled => Ended::Cancelled,
             _ => Ended::Unknown,
