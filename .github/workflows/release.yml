@@ -33,7 +33,7 @@ jobs:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
   tracking-term:
-    needs: [tracking-core, tracking-jsonl]
+    needs: [tracking, tracking-jsonl]
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: tracking-term
@@ -41,7 +41,8 @@ jobs:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
   tracking-jsonl:
-    needs: [tracking-core]
+    # tracking too, which its tests use: Cargo looks for them on crates.io as well.
+    needs: [tracking-core, tracking]
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: tracking-jsonl
