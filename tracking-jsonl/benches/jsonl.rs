@@ -120,7 +120,7 @@ fn bench_subscriber(c: &mut Criterion) {
             let task = tracking::task("train").entered();
             b.iter_batched(
                 || {
-                    guard.flush();
+                    guard.flush().unwrap();
                     file.truncate();
                 },
                 |()| {
@@ -147,7 +147,7 @@ fn bench_subscriber(c: &mut Criterion) {
             let task = tracking::task("train").entered();
             b.iter_batched(
                 || {
-                    guard.flush();
+                    guard.flush().unwrap();
                     file.truncate();
                 },
                 |()| {
@@ -174,7 +174,7 @@ fn bench_subscriber(c: &mut Criterion) {
             let _root = tracking::task("root").entered();
             b.iter_batched(
                 || {
-                    guard.flush();
+                    guard.flush().unwrap();
                     file.truncate();
                 },
                 |()| {
@@ -202,7 +202,7 @@ fn bench_subscriber(c: &mut Criterion) {
             .unwrap();
         tracking::with_subscriber(jsonl, || {
             let root = tracking::task("root").entered();
-            guard.flush();
+            guard.flush().unwrap();
             b.iter_batched(
                 || {
                     file.truncate();
@@ -217,7 +217,7 @@ fn bench_subscriber(c: &mut Criterion) {
                     }
                 },
                 |()| {
-                    guard.flush();
+                    guard.flush().unwrap();
                 },
                 BatchSize::SmallInput,
             );

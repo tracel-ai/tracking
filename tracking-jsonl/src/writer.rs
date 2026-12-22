@@ -4,8 +4,7 @@ use crate::subscriber::Flush;
 use serde::Serialize;
 use serde::ser::Serializer;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -24,14 +23,14 @@ pub(crate) type Held = Arc<Mutex<Vec<Record>>>;
 
 pub(crate) enum Message {
     Record(Record),
-    /// Write everything, then send on the channel.
-    Flush(SyncSender<()>),
+    /// Write everything, then send the first write error since the last flush.
+    Flush(SyncSender<io::Result<()>>),
     Stop,
 }
 
 /// Runs on its own thread, turning records into lines and writing them.
-pub(crate) struct Writer {
-    file: File,
+pub(crate) struct Writer<W> {
+    out: W,
     flush: Flush,
     /// Set when flushing manually.
     held: Option<Held>,
@@ -40,6 +39,10 @@ pub(crate) struct Writer {
     pending: Vec<u8>,
     open: HashMap<TaskId, OpenTask>,
     introduced: bool,
+    /// The first write error since the last [`Message::Flush`].
+    error: Option<io::Error>,
+    /// Set after a write fails: the file may end in the middle of a line.
+    torn: bool,
 }
 
 struct OpenTask {
@@ -173,16 +176,18 @@ struct BorrowedTaskEnd<'a> {
     time: f64,
 }
 
-impl Writer {
-    pub(crate) fn new(file: File, flush: Flush, held: Option<Held>) -> Writer {
+impl<W: Write> Writer<W> {
+    pub(crate) fn new(out: W, flush: Flush, held: Option<Held>) -> Writer<W> {
         Writer {
-            file,
+            out,
             flush,
             held,
             origin: Origin::current(),
             pending: Vec::with_capacity(PENDING_LIMIT),
             open: HashMap::new(),
             introduced: false,
+            error: None,
+            torn: false,
         }
     }
 
@@ -203,9 +208,7 @@ impl Writer {
                         match messages.try_recv() {
                             Ok(Message::Record(record)) => self.on_record(record),
                             Ok(Message::Flush(done)) => {
-                                self.take_held();
-                                self.flush();
-                                let _ = done.send(());
+                                let _ = done.send(self.flush_all());
                                 break;
                             }
                             Ok(Message::Stop) | Err(TryRecvError::Disconnected) => break 'outer,
@@ -214,9 +217,7 @@ impl Writer {
                     }
                 }
                 Ok(Message::Flush(done)) => {
-                    self.take_held();
-                    self.flush();
-                    let _ = done.send(());
+                    let _ = done.send(self.flush_all());
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -229,8 +230,15 @@ impl Writer {
                 }
             }
         }
+        let _ = self.flush_all();
+    }
+
+    /// Writes everything, held records included. Returns the first write error since the last
+    /// call.
+    fn flush_all(&mut self) -> io::Result<()> {
         self.take_held();
         self.flush();
+        self.error.take().map_or(Ok(()), Err)
     }
 
     /// Turns the records held on the caller's side into lines.
@@ -320,7 +328,7 @@ impl Writer {
 
     fn end(&mut self, end: &TaskEnd) {
         if let Some(mut task) = self.open.remove(&end.task()) {
-            self.progress(&mut task);
+            self.progress(&mut task, end.time());
         }
         let (outcome, reason) = match end.outcome() {
             record::Outcome::Succeeded => (Outcome::Succeeded, None),
@@ -345,13 +353,15 @@ impl Writer {
     fn flush(&mut self) {
         let mut open = std::mem::take(&mut self.open);
         for task in open.values_mut() {
-            self.progress(task);
+            self.progress(task, SystemTime::now());
         }
         self.open = open;
         self.write();
     }
 
-    fn progress(&mut self, task: &mut OpenTask) {
+    /// Queues the progress of a task, as it is at `time`, if it changed since it was last
+    /// written.
+    fn progress(&mut self, task: &mut OpenTask, time: SystemTime) {
         let progress = task.view.progress();
         let origin = self.origin.id();
         let id = task.view.id();
@@ -373,7 +383,7 @@ impl Writer {
                 total: progress.total,
                 message,
                 attributes: &empty,
-                time: unix_seconds(SystemTime::now()),
+                time: unix_seconds(time),
             };
             self.push_json(&line);
             Some((progress, message.map(str::to_owned)))
@@ -446,13 +456,22 @@ impl Writer {
 
     /// Writes all pending lines in one call. With `O_APPEND`, lines from other processes
     /// can't end up in the middle.
+    ///
+    /// Lines that can't be written are dropped, and the error is kept for the next
+    /// [`Message::Flush`].
     fn write(&mut self) {
         if self.pending.is_empty() {
             return;
         }
-        // Errors are ignored: a broken report shouldn't stop the program.
-        let _ = self.file.write_all(&self.pending);
+        if self.torn {
+            self.pending.insert(0, b'\n');
+        }
+        let written = self.out.write_all(&self.pending);
         self.pending.clear();
+        self.torn = written.is_err();
+        if let Err(error) = written {
+            self.error.get_or_insert(error);
+        }
     }
 }
 
@@ -475,11 +494,13 @@ fn unix_seconds(time: SystemTime) -> f64 {
 mod tests {
     use super::{
         BorrowedEvent, BorrowedMetric, BorrowedOutput, BorrowedProcess, BorrowedTaskEnd,
-        BorrowedTaskStart, BorrowedTaskUpdate, GlobalId, push_line,
+        BorrowedTaskStart, BorrowedTaskUpdate, GlobalId, Writer, push_line,
     };
     use crate::format::{Better, Line, Outcome};
+    use crate::subscriber::Flush;
     use serde::Serialize;
     use serde::ser::{Error, SerializeStruct, Serializer};
+    use std::io::{self, Write};
     use tracking_core::record::Record;
     use tracking_core::{Attributes, Subscriber, TaskBuilder, TaskId, Value, set_default};
 
@@ -498,6 +519,36 @@ mod tests {
             line.serialize_field("type", "event")?;
             Err(S::Error::custom("failed"))
         }
+    }
+
+    /// A file on a disk with room for `room` more bytes.
+    struct Disk {
+        written: Vec<u8>,
+        room: usize,
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = bytes.len().min(self.room);
+            if count == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.written.extend_from_slice(&bytes[..count]);
+            self.room -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn writer_on_a_disk_with(room: usize) -> Writer<Disk> {
+        let disk = Disk {
+            written: Vec::new(),
+            room,
+        };
+        Writer::new(disk, Flush::Manually, None)
     }
 
     fn task_id() -> TaskId {
@@ -653,6 +704,40 @@ mod tests {
         let bare = json(&line(Outcome::Succeeded, None, None));
 
         assert_eq!((rewritten(&full), rewritten(&bare)), (full, bare));
+    }
+
+    #[test]
+    fn a_flush_returns_the_error_of_a_write_before_it() {
+        let mut writer = writer_on_a_disk_with(0);
+        writer.pending.extend_from_slice(b"{}\n");
+        writer.write();
+        writer.out.room = 100;
+
+        let flushed = writer.flush_all();
+
+        assert_eq!(flushed.unwrap_err().kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn a_flush_does_not_return_an_error_twice() {
+        let mut writer = writer_on_a_disk_with(0);
+        writer.pending.extend_from_slice(b"{}\n");
+        let _ = writer.flush_all();
+
+        assert!(writer.flush_all().is_ok());
+    }
+
+    #[test]
+    fn the_batch_after_a_partial_write_starts_on_a_new_line() {
+        let mut writer = writer_on_a_disk_with(4);
+        writer.pending.extend_from_slice(b"{\"a\":1}\n");
+        writer.write();
+        writer.out.room = 100;
+        writer.pending.extend_from_slice(b"{}\n");
+
+        writer.write();
+
+        assert_eq!(writer.out.written, b"{\"a\"\n{}\n");
     }
 
     #[test]

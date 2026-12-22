@@ -96,7 +96,7 @@ impl Subscriber for JsonlSubscriber {
 ///     let _matmul = tracking::task("matmul").attr("size", size).entered();
 ///     // ... timed code ...
 ///     drop(_matmul);
-///     guard.flush();
+///     guard.flush()?;
 /// }
 /// # Ok::<_, std::io::Error>(())
 /// ```
@@ -158,6 +158,9 @@ impl JsonlBuilder {
 ///
 /// Dropping the guard writes any pending lines and waits for the thread to exit. Declare it
 /// before the program's tasks so that it is dropped after them.
+///
+/// Dropping it ignores write errors, as a report that can't be written shouldn't stop the
+/// program. To know that the report was written, call [`flush`](WriterGuard::flush) first.
 #[must_use = "dropping the guard stops the writer"]
 #[derive(Debug)]
 pub struct WriterGuard {
@@ -168,11 +171,19 @@ pub struct WriterGuard {
 impl WriterGuard {
     /// Writes all pending lines and the progress of open tasks, and waits until they are
     /// written.
-    pub fn flush(&self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of any write since the last call, including those the writer
+    /// thread made in between. The lines of a failed write are lost, and later ones are still
+    /// written.
+    pub fn flush(&self) -> io::Result<()> {
+        let stopped = || io::Error::other("the thread that writes the report stopped");
         let (done, wait) = mpsc::sync_channel(1);
-        if self.sender.send(Message::Flush(done)).is_ok() {
-            let _ = wait.recv();
-        }
+        self.sender
+            .send(Message::Flush(done))
+            .map_err(|_| stopped())?;
+        wait.recv().map_err(|_| stopped())?
     }
 }
 
